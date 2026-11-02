@@ -1,0 +1,9 @@
+{
+  "name": "linkedin-auto-resume",
+  "version": "1.0.0",
+  "bin": "index.js",
+  "dependencies": {
+    "fs-extra": "^11.3.0",
+    "puppeteer-core": "^24.3.1"
+  }
+}

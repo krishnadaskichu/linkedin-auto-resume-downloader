@@ -18,7 +18,6 @@ function isRealPdf(buf) {
 
 function isRealDoc(buf) {
     if (!buf || buf.length < 1024) return null;
-    // .docx is a ZIP container containing Word XML entries
     if (buf[0] === 0x50 && buf[1] === 0x4B && buf[2] === 0x03 && buf[3] === 0x04) {
         const probe = buf.slice(0, Math.min(buf.length, 65536)).toString('latin1');
         if (probe.includes('word/') || probe.includes('[Content_Types].xml')) {
@@ -26,7 +25,6 @@ function isRealDoc(buf) {
         }
         return null;
     }
-    // Legacy .doc (OLE2 compound file)
     if (buf[0] === 0xD0 && buf[1] === 0xCF && buf[2] === 0x11 && buf[3] === 0xE0) {
         return '.doc';
     }
@@ -46,15 +44,31 @@ function normalizeText(str) {
     return (str || '')
         .normalize('NFKD')
         .replace(/[\u0300-\u036f]/g, '')
+        .replace(/\s+is\s+(open\s+to\s+work|hiring)\b.*$/i, '')
         .replace(/\s+/g, ' ')
         .trim()
         .toLowerCase();
+}
+
+function namesRoughlyMatch(rowName, fullName) {
+    const isTrunc = /(\.{2,}|…)\s*$/.test((rowName || '').trim());
+    const a = normalizeText((rowName || '').replace(/(\.{2,}|…)+\s*$/g, ''));
+    const b = normalizeText((fullName || '').replace(/(\.{2,}|…)+\s*$/g, ''));
+    if (!a || !b) return false;
+    if (a === b) return true;
+    const ca = a.replace(/[^a-z0-9]/g, '');
+    const cb = b.replace(/[^a-z0-9]/g, '');
+    if (ca && ca === cb) return true;
+    if (isTrunc && a.length >= 4 && b.startsWith(a)) return true;
+    if (isTrunc && ca.length >= 4 && cb.startsWith(ca)) return true;
+    return false;
 }
 
 function cleanFileName(rawName) {
     const cleaned = (rawName || '')
         .normalize('NFKD')
         .replace(/[\u0300-\u036f]/g, '')
+        .replace(/\s+is\s+(open\s+to\s+work|hiring)\b.*$/i, '')
         .replace(/[^a-zA-Z0-9]/g, '_')
         .replace(/_+/g, '_')
         .replace(/^_|_$/g, '')
@@ -63,42 +77,10 @@ function cleanFileName(rawName) {
     return cleaned.length > 1 ? cleaned : `Candidate_${Date.now()}`;
 }
 
-function namesMatch(headerText, rawTargetName) {
-    const headerNorm = normalizeText(headerText);
-    if (!headerNorm || !rawTargetName) return false;
-
-    const isTruncated = /\.{2,}|…$/.test(rawTargetName.trim());
-    const targetClean = normalizeText(rawTargetName.replace(/(\.{2,}|…)+$/g, ''));
-    if (!targetClean) return false;
-
-    if (targetClean.length >= 3 && headerNorm.includes(targetClean)) return true;
-    const compactHeader = headerNorm.replace(/[^a-z0-9]/g, '');
-    const compactTarget = targetClean.replace(/[^a-z0-9]/g, '');
-    if (compactTarget.length >= 4 && compactHeader.includes(compactTarget)) return true;
-
-    const headerTokens = headerNorm.replace(/[^a-z0-9\s]/g, ' ').split(/\s+/).filter(Boolean);
-    const targetTokens = targetClean.replace(/[^a-z0-9\s]/g, ' ').split(/\s+/).filter(t => t.length >= 2);
-    if (targetTokens.length === 0) return false;
-
-    const tokenMatches = (tok, idx) => {
-        const isLast = idx === targetTokens.length - 1;
-        if (isTruncated && isLast && tok.length >= 2) {
-            return headerTokens.some(ht => ht.startsWith(tok));
-        }
-        return headerTokens.includes(tok);
-    };
-
-    if (targetTokens.length >= 2) {
-        let hits = 0;
-        for (let i = 0; i < targetTokens.length; i++) {
-            if (tokenMatches(targetTokens[i], i)) hits++;
-        }
-        return hits >= 2;
-    }
-
-    const single = targetTokens[0];
-    if (single.length < 3) return false;
-    return tokenMatches(single, 0);
+function isHiringPageUrl(url) {
+    if (!url) return false;
+    const u = url.toLowerCase();
+    return u.includes('/hiring/') || u.includes('/applicants');
 }
 
 function isLikelyResumeUrl(rawUrl) {
@@ -237,17 +219,35 @@ function findExistingResume(downloadPath, sanitizedName) {
     return { exists: false };
 }
 
+async function ensureOnHiringPage(page, lastHiringUrl) {
+    if (isHiringPageUrl(page.url())) return true;
+    console.log(`-> Guard: drifted to "${page.url()}". Returning to Hiring Applicants...`);
+    await page.goBack({ waitUntil: 'domcontentloaded' }).catch(() => {});
+    await new Promise(r => setTimeout(r, 1800));
+    if (isHiringPageUrl(page.url())) return true;
+
+    if (lastHiringUrl) {
+        await page.goto(lastHiringUrl, { waitUntil: 'networkidle2' }).catch(() => {});
+        await new Promise(r => setTimeout(r, 2000));
+    }
+    return isHiringPageUrl(page.url());
+}
+
 async function closeOpenModals(page) {
     const isResumeModalOpen = async () => {
         return page.evaluate(() => {
-            // 1. Standard dialog/modal check
+            const isDetailsDrawer = (el) => {
+                const txt = (el.textContent || '').slice(0, 200).toLowerCase();
+                return txt.includes('applicant details');
+            };
+
             const dialogs = Array.from(document.querySelectorAll('[role="dialog"], .artdeco-modal, [data-test-modal]'));
             if (dialogs.some(d => {
+                if (isDetailsDrawer(d)) return false;
                 const r = d.getBoundingClientRect();
                 return r.width > 120 && r.height > 120;
             })) return true;
 
-            // 2. Fallback: LinkedIn's Resume viewer popup (top-left "Resume" header + blue "Download" button at bottom-right)
             const vw = window.innerWidth;
             const vh = window.innerHeight;
             const hasResumeTitle = Array.from(document.querySelectorAll('h1, h2, h3, span, div')).some(el => {
@@ -269,17 +269,14 @@ async function closeOpenModals(page) {
 
     if (!(await isResumeModalOpen())) return;
 
-    // Attempt 1: Escape key
     await page.keyboard.press('Escape').catch(() => {});
     await new Promise(r => setTimeout(r, 350));
     if (!(await isResumeModalOpen())) return;
 
-    // Attempt 2: Click the X button inside the Resume modal header
     const xBtnCoords = await page.evaluate(() => {
         const vw = window.innerWidth;
         const buttons = Array.from(document.querySelectorAll('button, [role="button"]'));
 
-        // Priority A: labelled close/dismiss button inside any dialog or top-right corner
         const labelled = buttons.find(b => {
             const label = (b.getAttribute('aria-label') || '').toLowerCase();
             const txt = (b.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
@@ -294,7 +291,6 @@ async function closeOpenModals(page) {
             return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
         }
 
-        // Priority B: unlabelled icon-only button sitting at the top-right corner of the Resume modal
         const topRightIcon = buttons.find(b => {
             const r = b.getBoundingClientRect();
             const txt = (b.textContent || '').trim();
@@ -313,320 +309,14 @@ async function closeOpenModals(page) {
     await new Promise(r => setTimeout(r, 350));
     if (!(await isResumeModalOpen())) return;
 
-    // Attempt 3: Real mouse click on the detected X coordinates
     if (xBtnCoords) {
         await page.mouse.click(xBtnCoords.x, xBtnCoords.y).catch(() => {});
         await new Promise(r => setTimeout(r, 350));
         if (!(await isResumeModalOpen())) return;
     }
 
-    // Attempt 4: Click the dark backdrop margin outside the modal
     await page.mouse.click(12, 300).catch(() => {});
     await new Promise(r => setTimeout(r, 350));
-}
-
-async function findPaneGeometry(page) {
-    return page.evaluate(() => {
-        const vw = window.innerWidth;
-        const vh = window.innerHeight;
-        const metadataExact = new Set([
-            'must-have', 'preferred', 'top fit', 'good fit', 'maybe', 'not a fit',
-            'review', 'in review', 'auto-rejected', 'shortlisted',
-            'hiring pro', 'applicants', 'filter and sort', 'name', 'title',
-            'company', 'location', 'qualifications', 'view resume', 'resume',
-            'download', 'message', 'call', 'more', 'messaging', 'search',
-            'hiring dashboard', 'candidate search', 'next', 'previous'
-        ]);
-
-        const isNoise = (txt) => {
-            const low = txt.toLowerCase();
-            if (txt.length < 3 || txt.length > 90) return true;
-            if (metadataExact.has(low)) return true;
-            if (/^\d+\/\d+$/.test(txt) || /^\d+$/.test(txt)) return true;
-            if (/^(applied|updated)\b/i.test(txt)) return true;
-            if (/(must-have|preferred|others|in review|auto-rejected|top fit|good fit|not a fit|filter and sort|applicants\s*\(|view resume|download resume|hiring pro)/i.test(txt)) return true;
-            if (/^\(?[123](st|nd|rd)\)?$/i.test(txt)) return true;
-            return false;
-        };
-
-        const rawEls = Array.from(document.querySelectorAll(
-            'a[href*="/hiring/applicants/"] span[aria-hidden="true"], .hiring-applicants__list-item .artdeco-entity-lockup__title span[aria-hidden="true"], .artdeco-entity-lockup__title strong, .artdeco-entity-lockup__title span[aria-hidden="true"], p span[aria-hidden="true"]'
-        ));
-
-        const candidateEls = rawEls.filter(el => {
-            if (el.closest('[role="dialog"], .artdeco-modal, header, nav')) return false;
-            const r = el.getBoundingClientRect();
-            if (r.width <= 0 || r.height <= 0 || r.top < 110) return false;
-            if (r.top > vh - 60 && r.left > vw * 0.65) return false;
-            const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
-            return !isNoise(txt);
-        });
-
-        const getCard = (el) => el.closest('a[href*="/hiring/applicants/"], li.hiring-applicants__list-item, li, div[role="row"], div[role="button"], div[tabindex]');
-
-        // Group candidate name spans by vertical left-column alignment (within 60px)
-        const clusters = [];
-        for (const el of candidateEls) {
-            const r = el.getBoundingClientRect();
-            let cluster = clusters.find(c => Math.abs(c.anchorX - r.left) <= 60);
-            if (!cluster) {
-                cluster = { anchorX: r.left, els: [] };
-                clusters.push(cluster);
-            }
-            cluster.els.push(el);
-        }
-        clusters.sort((a, b) => (b.els.length - a.els.length) || (a.anchorX - b.anchorX));
-        const primaryEls = clusters.length > 0 ? clusters[0].els : candidateEls;
-
-        const minSpanLeft = primaryEls.length > 0
-            ? Math.min(...primaryEls.map(el => el.getBoundingClientRect().left))
-            : 0;
-        const maxSpanRight = primaryEls.length > 0
-            ? Math.max(...primaryEls.map(el => el.getBoundingClientRect().right))
-            : vw * 0.45;
-
-        // 1. Detect real right-pane signals (Resume button or profile heading outside list/table rows)
-        const rightSignalEls = [];
-        const signalNodes = Array.from(document.querySelectorAll('a, button, [role="button"], h1, h2, h3, .artdeco-entity-lockup__title, a[href*="/in/"]'));
-        for (const el of signalNodes) {
-            if (el.closest('[role="dialog"], .artdeco-modal, header, nav')) continue;
-            const r = el.getBoundingClientRect();
-            if (r.width <= 0 || r.height <= 0 || r.top < 70 || r.top > vh - 40) continue;
-            if (r.left < minSpanLeft + 180 || r.left > vw - 60) continue;
-            const txt = (el.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
-            const aria = (el.getAttribute('aria-label') || '').toLowerCase();
-            const tag = el.tagName.toLowerCase();
-            const isResumeBtn = (txt === 'resume' || txt === 'view resume' || txt === 'download resume' || aria.includes('view resume') || aria.includes('download resume')) && txt.length < 40;
-            const inRow = Boolean(el.closest('tr, [role="row"], .hiring-applicants__list-item'));
-            const isProfileHeading = !inRow && (tag === 'h1' || tag === 'h2' || tag === 'h3' || el.classList.contains('artdeco-entity-lockup__title') || (tag === 'a' && (el.getAttribute('href') || '').includes('/in/'))) &&
-                r.top < 520 && txt.length >= 3 && txt.length <= 90 &&
-                !/(applicants|hiring pro|messaging|filter and sort|qualifications|screening|mutual connection)/i.test(txt);
-            if (isResumeBtn || isProfileHeading) {
-                rightSignalEls.push({ left: r.left, isResumeBtn });
-            }
-        }
-        const hasRightPane = rightSignalEls.length > 0;
-        const earliestDetailLeft = hasRightPane
-            ? Math.min(...rightSignalEls.map(s => s.left))
-            : null;
-
-        // 2. Find the tightest scrollable list container holding candidate items
-        const scrollCounts = new Map();
-        for (const el of primaryEls) {
-            let cur = el.parentElement;
-            while (cur && cur !== document.body && cur !== document.documentElement) {
-                const style = window.getComputedStyle(cur);
-                const scrollable = (style.overflowY === 'auto' || style.overflowY === 'scroll' || cur.scrollHeight > cur.clientHeight + 20) && cur.clientHeight > 180;
-                if (scrollable && cur.getBoundingClientRect().width > 180) {
-                    scrollCounts.set(cur, (scrollCounts.get(cur) || 0) + 1);
-                    break;
-                }
-                cur = cur.parentElement;
-            }
-        }
-
-        let bestContainer = null;
-        let bestScore = -1;
-        for (const [el, count] of scrollCounts.entries()) {
-            const r = el.getBoundingClientRect();
-            const narrowBonus = r.width <= vw * 0.62 ? 50 : 0;
-            const score = narrowBonus + count * 10 - (r.left / vw);
-            if (count >= 1 && score > bestScore) {
-                bestScore = score;
-                bestContainer = el;
-            }
-        }
-
-        if (bestContainer) {
-            const r = bestContainer.getBoundingClientRect();
-            const itemsInContainer = primaryEls.filter(el => bestContainer.contains(el));
-
-            // Seeded at 0 so narrow card edges are never overridden by a wide wrapper
-            let narrowCardRight = 0;
-            for (const el of itemsInContainer) {
-                const card = getCard(el) || el;
-                const cr = card.getBoundingClientRect();
-                if (cr.width > 0 && cr.width <= vw * 0.62) {
-                    narrowCardRight = Math.max(narrowCardRight, cr.right);
-                }
-            }
-
-            let paneLeft = Math.max(0, Math.min(r.left, minSpanLeft - 20));
-            let paneRight;
-
-            if (r.width <= vw * 0.62) {
-                paneLeft = r.left;
-                paneRight = r.right;
-            } else if (earliestDetailLeft !== null) {
-                paneRight = Math.min(Math.max(maxSpanRight + 15, earliestDetailLeft - 12), vw * 0.68);
-                if (narrowCardRight > paneLeft + 180 && narrowCardRight < earliestDetailLeft + 20) {
-                    paneRight = Math.min(narrowCardRight, vw * 0.68);
-                }
-            } else if (narrowCardRight > paneLeft + 180) {
-                paneRight = Math.min(narrowCardRight, vw * 0.65);
-            } else {
-                paneRight = Math.min(Math.max(maxSpanRight + 80, paneLeft + 320), vw * 0.65);
-            }
-
-            const isTableView = !hasRightPane && r.width > vw * 0.72;
-
-            return {
-                found: true,
-                viewportWidth: vw,
-                left: paneLeft,
-                right: paneRight,
-                top: r.top,
-                bottom: r.bottom,
-                width: r.width,
-                scrollTop: bestContainer.scrollTop,
-                scrollHeight: bestContainer.scrollHeight,
-                clientHeight: bestContainer.clientHeight,
-                isTableView,
-                hasRightPane,
-                itemCount: itemsInContainer.length
-            };
-        }
-
-        const fallbackRight = earliestDetailLeft !== null
-            ? Math.min(Math.max(maxSpanRight + 15, earliestDetailLeft - 12), vw * 0.68)
-            : Math.min(Math.max(maxSpanRight + 60, vw * 0.45), vw * 0.62);
-
-        return {
-            found: primaryEls.length > 0,
-            viewportWidth: vw,
-            left: Math.max(0, minSpanLeft - 60),
-            right: fallbackRight,
-            top: 110,
-            bottom: vh,
-            width: fallbackRight - Math.max(0, minSpanLeft - 60),
-            isTableView: !hasRightPane && primaryEls.length > 0,
-            hasRightPane,
-            itemCount: primaryEls.length
-        };
-    }).catch(() => ({
-        found: false,
-        viewportWidth: 1280,
-        left: 0,
-        right: 540,
-        top: 110,
-        bottom: 720,
-        width: 540,
-        isTableView: false,
-        hasRightPane: false,
-        itemCount: 0
-    }));
-}
-
-async function getRightPaneHeader(page, splitRight) {
-    return page.evaluate((minRightX) => {
-        const candidates = [];
-        const els = Array.from(document.querySelectorAll('h1, h2, h3, .artdeco-entity-lockup__title, a[href*="/in/"]'));
-        for (const el of els) {
-            if (el.closest('[role="dialog"], .artdeco-modal, header, nav, tr, [role="row"], .hiring-applicants__list-item')) continue;
-            const r = el.getBoundingClientRect();
-            if (r.width <= 0 || r.height <= 0) continue;
-            if (r.left < minRightX - 25) continue;
-            if (r.top < 50 || r.top > 520) continue;
-
-            const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
-            if (txt.length < 3 || txt.length > 100) continue;
-            if (/(mutual connection|people you may know|messaging|hiring pro|applicant highlights|screening questions|resume|qualifications)/i.test(txt)) continue;
-
-            const tag = el.tagName.toLowerCase();
-            const fontSize = parseFloat(window.getComputedStyle(el).fontSize) || 14;
-            const priority = tag === 'h1' ? 4 : tag === 'h2' ? 3 : el.classList.contains('artdeco-entity-lockup__title') ? 2.5 : tag === 'h3' ? 2 : 1;
-            candidates.push({ txt, top: r.top, fontSize, priority });
-        }
-
-        if (candidates.length === 0) return '';
-        candidates.sort((a, b) => {
-            if (Math.abs(a.priority - b.priority) > 0.1) return b.priority - a.priority;
-            if (Math.abs(a.top - b.top) > 60) return a.top - b.top;
-            return b.fontSize - a.fontSize;
-        });
-        return candidates[0].txt;
-    }, splitRight).catch(() => '');
-}
-
-async function scrollListContainer(page, pane, mode) {
-    return page.evaluate((p, scrollMode) => {
-        const vw = window.innerWidth;
-        const vh = window.innerHeight;
-
-        // Exclude the right-hand "Applicant details" drawer if open
-        let detailsPanel = null;
-        const panelLabels = Array.from(document.querySelectorAll('h1, h2, h3, h4, span, div, p')).filter(el => {
-            if (el.children.length > 1) return false;
-            const txt = (el.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
-            if (txt !== 'applicant details') return false;
-            const r = el.getBoundingClientRect();
-            return r.width > 0 && r.height > 0 && r.top < 160 && r.left > vw * 0.22;
-        });
-        for (const label of panelLabels) {
-            let cur = label.parentElement;
-            while (cur && cur !== document.body && cur !== document.documentElement) {
-                const r = cur.getBoundingClientRect();
-                if (r.left < vw * 0.20 || r.width > vw * 0.72) break;
-                if (r.width >= 280 && r.height >= vh * 0.45) detailsPanel = cur;
-                cur = cur.parentElement;
-            }
-            if (detailsPanel) break;
-        }
-
-        // Use the SAME selectors as getVisibleCandidates to hit the real INNER list container
-        const sampleEls = Array.from(document.querySelectorAll(
-            'a[href*="/hiring/applicants/"] span[aria-hidden="true"], .hiring-applicants__list-item .artdeco-entity-lockup__title span[aria-hidden="true"], .artdeco-entity-lockup__title strong, .artdeco-entity-lockup__title span[aria-hidden="true"], p span[aria-hidden="true"]'
-        )).filter(el => {
-            if (el.closest('[role="dialog"], .artdeco-modal, header, nav')) return false;
-            if (detailsPanel && detailsPanel.contains(el)) return false;
-            const r = el.getBoundingClientRect();
-            const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
-            return r.width > 0 && r.height > 0 && r.left >= p.left - 25 && r.left <= p.right + 25 && txt.length >= 3;
-        });
-
-        // Vote on the nearest scrollable ancestor (the inner candidate list scrollbar)
-        const containerVotes = new Map();
-        for (const el of sampleEls) {
-            let cur = el.parentElement;
-            while (cur && cur !== document.body && cur !== document.documentElement) {
-                const style = window.getComputedStyle(cur);
-                const canScroll = (style.overflowY === 'auto' || style.overflowY === 'scroll') && cur.scrollHeight > cur.clientHeight + 15;
-                if (canScroll && cur.clientHeight >= 140 && cur.getBoundingClientRect().width > 180) {
-                    containerVotes.set(cur, (containerVotes.get(cur) || 0) + 1);
-                    break;
-                }
-                cur = cur.parentElement;
-            }
-        }
-
-        let targetContainer = null;
-        let bestVotes = 0;
-        for (const [el, votes] of containerVotes.entries()) {
-            if (votes > bestVotes) {
-                bestVotes = votes;
-                targetContainer = el;
-            }
-        }
-
-        // Fallback for classic single-scroll LinkedIn pages with no inner container
-        if (!targetContainer) {
-            targetContainer = document.scrollingElement || document.documentElement;
-        }
-
-        const before = targetContainer.scrollTop;
-        if (scrollMode === 'top') {
-            targetContainer.scrollTop = 0;
-        } else if (scrollMode === 'bottom') {
-            targetContainer.scrollTop = targetContainer.scrollHeight;
-        } else {
-            const step = Math.min(Math.max(Math.round(targetContainer.clientHeight * 0.55), 180), 260);
-            targetContainer.scrollTop = Math.min(targetContainer.scrollHeight, targetContainer.scrollTop + step);
-        }
-
-        const after = targetContainer.scrollTop;
-        const atBottom = (after + targetContainer.clientHeight) >= (targetContainer.scrollHeight - 15);
-        return { found: true, moved: Math.abs(after - before) > 5, atBottom, scrollTop: after };
-    }, pane, mode).catch(() => ({ found: false, moved: false, atBottom: true }));
 }
 
 async function scrollOuterPage(page, mode) {
@@ -635,199 +325,33 @@ async function scrollOuterPage(page, mode) {
         const vh = window.innerHeight;
         const targets = [document.scrollingElement || document.documentElement];
 
-        // Also scroll any full-page outer layout wrapper (distinct from the inner list)
         for (const el of document.querySelectorAll('*')) {
             if (el === document.body || el === document.documentElement) continue;
             const style = window.getComputedStyle(el);
-            const canScroll = (style.overflowY === 'auto' || style.overflowY === 'scroll') && el.scrollHeight > el.clientHeight + 20;
+            const canScroll = (style.overflowY === 'auto' || style.overflowY === 'scroll' || style.overflowY === 'overlay') &&
+                el.scrollHeight > el.clientHeight + 20;
             if (!canScroll) continue;
             const r = el.getBoundingClientRect();
-            if (r.width >= vw * 0.72 && r.height >= vh * 0.65) {
+            if (r.width >= vw * 0.45 && r.height >= vh * 0.45) {
                 targets.push(el);
             }
         }
 
         for (const t of targets) {
             t.scrollTop = scrollMode === 'bottom' ? t.scrollHeight : 0;
+            t.dispatchEvent(new Event('scroll', { bubbles: true }));
         }
         window.scrollTo(0, scrollMode === 'bottom' ? document.body.scrollHeight : 0);
     }, mode).catch(() => {});
-}
 
-async function getVisibleCandidates(page, pane) {
-    return page.evaluate((p) => {
-        const vw = window.innerWidth;
-        const vh = window.innerHeight;
-        const metadataExact = new Set([
-            'must-have', 'preferred', 'top fit', 'good fit', 'maybe', 'not a fit',
-            'review', 'in review', 'auto-rejected', 'shortlisted',
-            'hiring pro', 'applicants', 'filter and sort', 'name', 'title',
-            'company', 'location', 'qualifications', 'view resume', 'resume',
-            'download', 'message', 'call', 'more', 'messaging', 'search',
-            'hiring dashboard', 'candidate search', 'next', 'previous', 'applicant details'
-        ]);
-
-        const isNoise = (txt) => {
-            const low = txt.toLowerCase();
-            if (txt.length < 3 || txt.length > 90) return true;
-            if (metadataExact.has(low)) return true;
-            if (/^\d+\/\d+$/.test(txt) || /^\d+$/.test(txt)) return true;
-            if (/^(applied|updated)\b/i.test(txt)) return true;
-            if (/(must-have|preferred|others|in review|auto-rejected|top fit|good fit|not a fit|filter and sort|applicants\s*\(|view resume|download resume|hiring pro|applicant details)/i.test(txt)) return true;
-            if (/^\(?[123](st|nd|rd)\)?$/i.test(txt)) return true;
-            return false;
-        };
-
-        // Exclude anything inside the right-hand "Applicant details" drawer
-        let detailsPanel = null;
-        const panelLabels = Array.from(document.querySelectorAll('h1, h2, h3, h4, span, div, p')).filter(el => {
-            if (el.children.length > 1) return false;
-            const txt = (el.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
-            if (txt !== 'applicant details') return false;
-            const r = el.getBoundingClientRect();
-            return r.width > 0 && r.height > 0 && r.top < 160 && r.left > vw * 0.22;
-        });
-        for (const label of panelLabels) {
-            let cur = label.parentElement;
-            while (cur && cur !== document.body && cur !== document.documentElement) {
-                const r = cur.getBoundingClientRect();
-                if (r.left < vw * 0.20 || r.width > vw * 0.72) break;
-                if (r.width >= 280 && r.height >= vh * 0.45) detailsPanel = cur;
-                cur = cur.parentElement;
-            }
-            if (detailsPanel) break;
-        }
-
-        const rawEls = Array.from(document.querySelectorAll(
-            'a[href*="/hiring/applicants/"] span[aria-hidden="true"], .hiring-applicants__list-item .artdeco-entity-lockup__title span[aria-hidden="true"], .artdeco-entity-lockup__title strong, .artdeco-entity-lockup__title span[aria-hidden="true"], p span[aria-hidden="true"]'
-        ));
-
-        const filtered = [];
-        for (const el of rawEls) {
-            if (el.closest('[role="dialog"], .artdeco-modal, header, nav')) continue;
-            if (detailsPanel && detailsPanel.contains(el)) continue;
-            const r = el.getBoundingClientRect();
-            if (r.width <= 0 || r.height <= 0) continue;
-            if (r.left < p.left - 15 || r.left > p.right + 15) continue;
-            if (r.top > vh - 60 && r.left > vw * 0.65) continue;
-
-            const name = (el.textContent || '').replace(/\s+/g, ' ').trim();
-            if (isNoise(name)) continue;
-
-            filtered.push({ el, name, r });
-        }
-
-        // Keep the leftmost vertical column of candidate names (ignores Title/Company/Location columns)
-        const clusters = [];
-        for (const item of filtered) {
-            let cluster = clusters.find(c => Math.abs(c.anchorX - item.r.left) <= 50);
-            if (!cluster) {
-                cluster = { anchorX: item.r.left, items: [] };
-                clusters.push(cluster);
-            }
-            cluster.items.push(item);
-        }
-
-        let primaryItems = filtered;
-        if (clusters.length > 0) {
-            const maxCount = Math.max(...clusters.map(c => c.items.length));
-            const majorClusters = clusters
-                .filter(c => c.items.length >= Math.max(1, Math.floor(maxCount * 0.5)))
-                .sort((a, b) => a.anchorX - b.anchorX);
-            primaryItems = majorClusters[0].items;
-        }
-
-        const results = [];
-        const seenInDom = new Set();
-        for (const { el, name, r } of primaryItems) {
-            const card = el.closest('a[href*="/hiring/applicants/"], li.hiring-applicants__list-item, li, div[role="row"], div[role="button"], div[tabindex]') || el.parentElement;
-            const link = (card && card.tagName === 'A' ? card : (card && card.querySelector ? card.querySelector('a[href*="/hiring/applicants/"]') : null));
-            const href = link ? (link.getAttribute('href') || '').split('?')[0] : '';
-            const key = href || name.toLowerCase();
-
-            if (seenInDom.has(key)) continue;
-            seenInDom.add(key);
-
-            results.push({ key, name, href, top: r.top });
-        }
-
-        results.sort((a, b) => a.top - b.top);
-        return results;
-    }, pane).catch(() => []);
-}
-
-async function clickCandidateInList(page, pane, targetKey, targetName, mode) {
-    const coords = await page.evaluate((p, key, name, clickMode) => {
-        const vw = window.innerWidth;
-        const vh = window.innerHeight;
-
-        let detailsPanel = null;
-        const panelLabels = Array.from(document.querySelectorAll('h1, h2, h3, h4, span, div, p')).filter(el => {
-            if (el.children.length > 1) return false;
-            const txt = (el.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
-            if (txt !== 'applicant details') return false;
-            const r = el.getBoundingClientRect();
-            return r.width > 0 && r.height > 0 && r.top < 160 && r.left > vw * 0.22;
-        });
-        for (const label of panelLabels) {
-            let cur = label.parentElement;
-            while (cur && cur !== document.body && cur !== document.documentElement) {
-                const r = cur.getBoundingClientRect();
-                if (r.left < vw * 0.20 || r.width > vw * 0.72) break;
-                if (r.width >= 280 && r.height >= vh * 0.45) detailsPanel = cur;
-                cur = cur.parentElement;
-            }
-            if (detailsPanel) break;
-        }
-
-        const rawEls = Array.from(document.querySelectorAll(
-            'a[href*="/hiring/applicants/"] span[aria-hidden="true"], .hiring-applicants__list-item .artdeco-entity-lockup__title span[aria-hidden="true"], .artdeco-entity-lockup__title strong, .artdeco-entity-lockup__title span[aria-hidden="true"], p span[aria-hidden="true"]'
-        ));
-
-        let matchEl = null;
-        for (const el of rawEls) {
-            if (el.closest('[role="dialog"], .artdeco-modal, header, nav')) continue;
-            if (detailsPanel && detailsPanel.contains(el)) continue;
-            const r = el.getBoundingClientRect();
-            if (r.width <= 0 || r.height <= 0) continue;
-            if (r.left < p.left - 15 || r.left > p.right + 15) continue;
-
-            const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
-            const card = el.closest('a[href*="/hiring/applicants/"], li.hiring-applicants__list-item, li, div[role="row"], div[role="button"], div[tabindex]') || el.parentElement;
-            const link = (card && card.tagName === 'A' ? card : (card && card.querySelector ? card.querySelector('a[href*="/hiring/applicants/"]') : null));
-            const href = link ? (link.getAttribute('href') || '').split('?')[0] : '';
-            const elKey = href || txt.toLowerCase();
-
-            if (elKey === key || txt === name) {
-                matchEl = el;
-                break;
-            }
-        }
-
-        if (!matchEl) return null;
-
-        const card = matchEl.closest('a[href*="/hiring/applicants/"], li.hiring-applicants__list-item, div[role="button"], a, li') || matchEl.parentElement;
-        matchEl.scrollIntoView({ behavior: 'instant', block: 'center' });
-
-        if (clickMode === 'js-card' && card && typeof card.click === 'function') {
-            card.click();
-        } else if (clickMode === 'js-span' && typeof matchEl.click === 'function') {
-            matchEl.click();
-        }
-
-        const r = matchEl.getBoundingClientRect();
-        return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
-    }, pane, targetKey, targetName, mode).catch(() => null);
-
-    if (coords && mode === 'mouse') {
-        await new Promise(r => setTimeout(r, 150));
-        await page.mouse.click(coords.x, coords.y).catch(() => {});
+    if (mode === 'bottom') {
+        await page.mouse.move(640, 260).catch(() => {});
+        await page.mouse.wheel({ deltaY: 1200 }).catch(() => {});
     }
-    return Boolean(coords);
 }
 
-async function findResumeButton(page, pane, targetKey, targetName) {
-    return page.evaluate((p, key, name) => {
+async function getDetailsPanelCandidate(page) {
+    return page.evaluate(() => {
         const vw = window.innerWidth;
         const vh = window.innerHeight;
 
@@ -837,7 +361,7 @@ async function findResumeButton(page, pane, targetKey, targetName) {
                 const txt = (el.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
                 if (txt !== 'applicant details') return false;
                 const r = el.getBoundingClientRect();
-                return r.width > 0 && r.height > 0 && r.top < 160 && r.left > vw * 0.22;
+                return r.width > 0 && r.height > 0 && r.top > -300 && r.top < 240 && r.left > vw * 0.22;
             });
 
             for (const label of labels) {
@@ -856,6 +380,145 @@ async function findResumeButton(page, pane, targetKey, targetName) {
             return null;
         };
 
+        const cleanName = (raw) => {
+            let s = (raw || '').replace(/\s+/g, ' ').trim();
+            if (s.length >= 6 && s.length % 2 === 0) {
+                const half = s.slice(0, s.length / 2);
+                if (s.slice(s.length / 2) === half) s = half;
+            }
+            const parts = s.split(' ');
+            if (parts.length >= 2 && parts.length % 2 === 0) {
+                const mid = parts.length / 2;
+                if (parts.slice(0, mid).join(' ') === parts.slice(mid).join(' ')) {
+                    s = parts.slice(0, mid).join(' ');
+                }
+            }
+            s = s.replace(/\s*[·•]\s*[123](st|nd|rd)\+?\b.*$/i, '').trim();
+            return s;
+        };
+
+        const panel = findDetailsPanel();
+        if (!panel) return { open: false, name: '', key: '', panelLeft: 0 };
+
+        const pr = panel.getBoundingClientRect();
+
+        const candidates = [];
+        const nodes = Array.from(panel.querySelectorAll('h1, h2, h3, a[href*="/in/"], .artdeco-entity-lockup__title'));
+        for (const el of nodes) {
+            const r = el.getBoundingClientRect();
+            if (r.width <= 0 || r.height <= 0) continue;
+            if (r.top < pr.top + 35 || r.top > pr.top + 320) continue;
+
+            const ariaSpan = el.querySelector('span[aria-hidden="true"]');
+            const rawTxt = ariaSpan ? ariaSpan.textContent : el.textContent;
+            const txt = cleanName(rawTxt);
+            if (txt.length < 2 || txt.length > 90) continue;
+            if (/^(applicant details|resume|view resume|shortlist|contact|reject|qualifications|screening questions|interview with ai|mutual connections?)$/i.test(txt)) continue;
+            if (/(mutual connection|applied \d|connections$)/i.test(txt)) continue;
+
+            const tag = el.tagName.toLowerCase();
+            const fontSize = parseFloat(window.getComputedStyle(el).fontSize) || 14;
+            const priority = tag === 'h1' ? 4 : tag === 'h2' ? 3.5 : (tag === 'a' && (el.getAttribute('href') || '').includes('/in/')) ? 3 : tag === 'h3' ? 2.5 : 2;
+            candidates.push({ el, txt, top: r.top, fontSize, priority });
+        }
+
+        candidates.sort((a, b) => {
+            if (Math.abs(a.fontSize - b.fontSize) > 2) return b.fontSize - a.fontSize;
+            if (Math.abs(a.priority - b.priority) > 0.1) return b.priority - a.priority;
+            return a.top - b.top;
+        });
+
+        const topMatch = candidates.length > 0 ? candidates[0] : null;
+        const name = topMatch ? topMatch.txt : '';
+
+        let uniqueId = '';
+        const urlMatch = window.location.href.match(/(?:applicants\/|selectedApplicant=|applicantId=)(\d{5,})/i);
+        if (urlMatch) {
+            uniqueId = `app_${urlMatch[1]}`;
+        } else if (topMatch) {
+            const ownLink = topMatch.el.closest('a[href*="/in/"]') || topMatch.el.querySelector('a[href*="/in/"]');
+            if (ownLink) {
+                uniqueId = (ownLink.getAttribute('href') || '').split('?')[0];
+            }
+        }
+
+        let subline = '';
+        if (topMatch) {
+            const headerBlock = topMatch.el.parentElement;
+            if (headerBlock) {
+                subline = (headerBlock.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 90).toLowerCase();
+            }
+        }
+
+        const key = uniqueId || `${name.toLowerCase()}::${subline}`;
+
+        return {
+            open: true,
+            name,
+            key,
+            panelLeft: Math.round(pr.left),
+            panelTop: Math.round(pr.top),
+            panelWidth: Math.round(pr.width)
+        };
+    }).catch(() => ({ open: false, name: '', key: '', panelLeft: 0 }));
+}
+
+async function scrollDetailsPanelTop(page) {
+    await page.evaluate(() => {
+        const vw = window.innerWidth;
+        const vh = window.innerHeight;
+        const labels = Array.from(document.querySelectorAll('h1, h2, h3, h4, span, div, p')).filter(el => {
+            if (el.children.length > 1) return false;
+            const txt = (el.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+            const r = el.getBoundingClientRect();
+            return txt === 'applicant details' && r.width > 0 && r.top > -300 && r.top < 240 && r.left > vw * 0.22;
+        });
+
+        let panel = null;
+        for (const label of labels) {
+            let cur = label.parentElement;
+            while (cur && cur !== document.body && cur !== document.documentElement) {
+                const r = cur.getBoundingClientRect();
+                if (r.left < vw * 0.20 || r.width > vw * 0.72) break;
+                if (r.width >= 280 && r.height >= vh * 0.45) panel = cur;
+                cur = cur.parentElement;
+            }
+            if (panel) break;
+        }
+        if (!panel) return;
+
+        panel.scrollTop = 0;
+        for (const el of panel.querySelectorAll('*')) {
+            if (el.scrollTop > 0) el.scrollTop = 0;
+        }
+    }).catch(() => {});
+}
+
+async function findResumeButtonInPanel(page) {
+    return page.evaluate(() => {
+        const vw = window.innerWidth;
+        const vh = window.innerHeight;
+
+        const labels = Array.from(document.querySelectorAll('h1, h2, h3, h4, span, div, p')).filter(el => {
+            if (el.children.length > 1) return false;
+            const txt = (el.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+            const r = el.getBoundingClientRect();
+            return txt === 'applicant details' && r.width > 0 && r.top > -300 && r.top < 240 && r.left > vw * 0.22;
+        });
+
+        let panel = null;
+        for (const label of labels) {
+            let cur = label.parentElement;
+            while (cur && cur !== document.body && cur !== document.documentElement) {
+                const r = cur.getBoundingClientRect();
+                if (r.left < vw * 0.20 || r.width > vw * 0.72) break;
+                if (r.width >= 280 && r.height >= vh * 0.45) panel = cur;
+                cur = cur.parentElement;
+            }
+            if (panel) break;
+        }
+        if (!panel) return { found: false };
+
         const isVisibleOnTop = (el) => {
             const r = el.getBoundingClientRect();
             if (r.width <= 0 || r.height <= 0) return false;
@@ -865,8 +528,7 @@ async function findResumeButton(page, pane, targetKey, targetName) {
             return Boolean(hit && (el === hit || el.contains(hit) || hit.contains(el)));
         };
 
-        const scoreResumeEl = (el, inPanel) => {
-            if (!inPanel && el.closest('[role="dialog"], .artdeco-modal, header, nav')) return 0;
+        const scoreResumeEl = (el) => {
             const r = el.getBoundingClientRect();
             if (r.width <= 0 || r.height <= 0) return 0;
 
@@ -886,50 +548,20 @@ async function findResumeButton(page, pane, targetKey, targetName) {
             return 0;
         };
 
-        // 1. Strictly inside the visible "Applicant details" drawer (ignores hidden table rows behind it)
-        const panel = findDetailsPanel();
-        if (panel) {
-            const matches = Array.from(panel.querySelectorAll('a, button, [role="button"]'))
-                .map(el => ({ el, score: scoreResumeEl(el, true) }))
-                .filter(item => item.score > 0)
-                .sort((a, b) => b.score - a.score);
-
-            for (const item of matches) {
-                if (!isVisibleOnTop(item.el)) {
-                    item.el.scrollIntoView({ behavior: 'instant', block: 'center' });
-                }
-                if (!isVisibleOnTop(item.el)) continue;
-                const r = item.el.getBoundingClientRect();
-                return {
-                    found: true,
-                    source: 'details-panel',
-                    label: (item.el.textContent || item.el.getAttribute('aria-label') || 'Resume').replace(/\s+/g, ' ').trim(),
-                    x: Math.round(r.left + r.width / 2),
-                    y: Math.round(r.top + r.height / 2),
-                    href: item.el.href || item.el.getAttribute('href') || ''
-                };
-            }
-            return { found: false };
-        }
-
-        // 2. Fallback for classic split-screen without "Applicant details" heading
-        const minRightX = p.hasRightPane ? (p.right - 10) : Math.max(p.right - 15, p.viewportWidth * 0.36);
-        const matches = Array.from(document.querySelectorAll('a, button, [role="button"]'))
-            .filter(el => !el.closest('tr, [role="row"], .hiring-applicants__list-item'))
-            .filter(el => el.getBoundingClientRect().left >= minRightX)
-            .map(el => ({ el, score: scoreResumeEl(el, false) }))
+        const matches = Array.from(panel.querySelectorAll('a, button, [role="button"]'))
+            .map(el => ({ el, score: scoreResumeEl(el) }))
             .filter(item => item.score > 0)
             .sort((a, b) => b.score - a.score);
 
         for (const item of matches) {
             if (!isVisibleOnTop(item.el)) {
-                item.el.scrollIntoView({ behavior: 'instant', block: 'center' });
+                item.el.scrollIntoView({ behavior: 'instant', block: 'nearest' });
             }
             if (!isVisibleOnTop(item.el)) continue;
             const r = item.el.getBoundingClientRect();
             return {
                 found: true,
-                source: 'right-pane',
+                source: 'details-panel',
                 label: (item.el.textContent || item.el.getAttribute('aria-label') || 'Resume').replace(/\s+/g, ' ').trim(),
                 x: Math.round(r.left + r.width / 2),
                 y: Math.round(r.top + r.height / 2),
@@ -938,22 +570,802 @@ async function findResumeButton(page, pane, targetKey, targetName) {
         }
 
         return { found: false };
-    }, pane, targetKey, targetName).catch(() => ({ found: false }));
+    }).catch(() => ({ found: false }));
 }
 
-async function scrollRightPane(page, pane, mode) {
-    await page.evaluate((p, scrollMode) => {
-        const minRightX = p.hasRightPane ? (p.right - 10) : Math.max(p.right - 15, p.viewportWidth * 0.36);
-        const els = Array.from(document.querySelectorAll('*'));
-        for (const el of els) {
-            if (el.closest('[role="dialog"], .artdeco-modal')) continue;
+async function getPanelHeaderButtons(page) {
+    return page.evaluate(() => {
+        const vw = window.innerWidth;
+        const vh = window.innerHeight;
+
+        const labels = Array.from(document.querySelectorAll('h1, h2, h3, h4, span, div, p')).filter(el => {
+            if (el.children.length > 1) return false;
+            const txt = (el.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
             const r = el.getBoundingClientRect();
-            if (r.left >= minRightX - 40 && r.width > 200 && el.scrollHeight > el.clientHeight + 10) {
-                if (scrollMode === 'top') el.scrollTop = 0;
-                else el.scrollTop = Math.min(el.scrollHeight, el.scrollTop + 420);
+            return txt === 'applicant details' && r.width > 0 && r.top > -300 && r.top < 240 && r.left > vw * 0.22;
+        });
+
+        let panel = null;
+        for (const label of labels) {
+            let cur = label.parentElement;
+            while (cur && cur !== document.body && cur !== document.documentElement) {
+                const r = cur.getBoundingClientRect();
+                if (r.left < vw * 0.20 || r.width > vw * 0.72) break;
+                if (r.width >= 280 && r.height >= vh * 0.45) panel = cur;
+                cur = cur.parentElement;
+            }
+            if (panel) break;
+        }
+        if (!panel) return { foundPanel: false, next: null, close: null };
+
+        const pr = panel.getBoundingClientRect();
+        const headerBtns = Array.from(panel.querySelectorAll('button, [role="button"]'))
+            .map(el => {
+                const r = el.getBoundingClientRect();
+                const aria = (el.getAttribute('aria-label') || '').toLowerCase();
+                const title = (el.getAttribute('title') || '').toLowerCase();
+                const style = window.getComputedStyle(el);
+                const disabled = Boolean(
+                    el.disabled ||
+                    el.getAttribute('aria-disabled') === 'true' ||
+                    style.pointerEvents === 'none' ||
+                    parseFloat(style.opacity || '1') < 0.45
+                );
+                return { el, r, aria, title, disabled };
+            })
+            .filter(b =>
+                b.r.width >= 14 && b.r.width <= 68 &&
+                b.r.height >= 14 && b.r.height <= 68 &&
+                b.r.top >= pr.top - 5 && b.r.top <= pr.top + 90 &&
+                b.r.left >= pr.left + pr.width * 0.55
+            )
+            .sort((a, b) => a.r.left - b.r.left);
+
+        let nextBtn = headerBtns.find(b =>
+            (b.aria.includes('next') || b.title.includes('next')) &&
+            !b.aria.includes('close') && !b.aria.includes('dismiss')
+        );
+        let closeBtn = headerBtns.find(b =>
+            b.aria.includes('close') || b.aria.includes('dismiss') || b.title.includes('close')
+        );
+
+        if (!nextBtn && headerBtns.length >= 3) {
+            nextBtn = headerBtns[headerBtns.length - 2];
+        }
+        if (!closeBtn && headerBtns.length >= 1) {
+            closeBtn = headerBtns[headerBtns.length - 1];
+        }
+
+        const toInfo = (b) => b ? {
+            disabled: b.disabled,
+            x: Math.round(b.r.left + b.r.width / 2),
+            y: Math.round(b.r.top + b.r.height / 2),
+            aria: b.aria
+        } : null;
+
+        return {
+            foundPanel: true,
+            next: toInfo(nextBtn),
+            close: toInfo(closeBtn)
+        };
+    }).catch(() => ({ foundPanel: false, next: null, close: null }));
+}
+
+async function advanceWithNextArrow(page, prevKey, prevName) {
+    await scrollOuterPage(page, 'top');
+    await new Promise(r => setTimeout(r, 150));
+
+    let btns = await getPanelHeaderButtons(page);
+    if (!btns.foundPanel || !btns.next) {
+        return { moved: false, reason: 'no-arrow' };
+    }
+    if (btns.next.disabled) {
+        await new Promise(r => setTimeout(r, 800));
+        btns = await getPanelHeaderButtons(page);
+        if (!btns.next || btns.next.disabled) {
+            return { moved: false, reason: 'disabled' };
+        }
+    }
+
+    const waitForChange = async (tries) => {
+        for (let i = 0; i < tries; i++) {
+            await new Promise(r => setTimeout(r, 400));
+            const curr = await getDetailsPanelCandidate(page);
+            if (!curr.open) return { moved: false, reason: 'panel-closed' };
+            if (curr.name && (curr.key !== prevKey || curr.name !== prevName)) {
+                return { moved: true, candidate: curr };
             }
         }
-    }, pane, mode).catch(() => {});
+        return null;
+    };
+
+    if (btns.next.y > 0) {
+        await page.mouse.click(btns.next.x, btns.next.y).catch(() => {});
+        const res1 = await waitForChange(12);
+        if (res1) return res1;
+    }
+
+    await page.evaluate(() => {
+        const vw = window.innerWidth;
+        const vh = window.innerHeight;
+        const labels = Array.from(document.querySelectorAll('h1, h2, h3, h4, span, div, p')).filter(el => {
+            if (el.children.length > 1) return false;
+            const txt = (el.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+            const r = el.getBoundingClientRect();
+            return txt === 'applicant details' && r.width > 0 && r.top > -300 && r.top < 240 && r.left > vw * 0.22;
+        });
+        let panel = null;
+        for (const label of labels) {
+            let cur = label.parentElement;
+            while (cur && cur !== document.body && cur !== document.documentElement) {
+                const r = cur.getBoundingClientRect();
+                if (r.left < vw * 0.20 || r.width > vw * 0.72) break;
+                if (r.width >= 280 && r.height >= vh * 0.45) panel = cur;
+                cur = cur.parentElement;
+            }
+            if (panel) break;
+        }
+        if (!panel) return;
+        const pr = panel.getBoundingClientRect();
+        const headerBtns = Array.from(panel.querySelectorAll('button, [role="button"]'))
+            .filter(el => {
+                const r = el.getBoundingClientRect();
+                return r.width >= 14 && r.width <= 68 && r.height >= 14 && r.height <= 68 &&
+                       r.top >= pr.top - 5 && r.top <= pr.top + 90 && r.left >= pr.left + pr.width * 0.55;
+            })
+            .sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left);
+
+        let nextBtn = headerBtns.find(el => {
+            const aria = (el.getAttribute('aria-label') || '').toLowerCase();
+            const title = (el.getAttribute('title') || '').toLowerCase();
+            return (aria.includes('next') || title.includes('next')) && !aria.includes('close') && !aria.includes('dismiss');
+        });
+        if (!nextBtn && headerBtns.length >= 3) nextBtn = headerBtns[headerBtns.length - 2];
+        if (nextBtn && !nextBtn.disabled && nextBtn.getAttribute('aria-disabled') !== 'true') {
+            nextBtn.click();
+        }
+    }).catch(() => {});
+
+    const res2 = await waitForChange(10);
+    if (res2) return res2;
+
+    return { moved: false, reason: 'no-change' };
+}
+
+async function getLeftListRows(page) {
+    return page.evaluate(() => {
+        const url = window.location.href.toLowerCase();
+        if (!url.includes('/hiring/') && !url.includes('/applicants')) return [];
+
+        const vw = window.innerWidth;
+        const vh = window.innerHeight;
+        const noise = /^(must-have|preferred|top fit|good fit|maybe|not a fit|review|in review|auto-rejected|shortlisted|hiring pro|applicants|filter and sort|name|title|company|location|qualifications|view resume|resume|download|message|call|more|messaging|search|hiring dashboard|candidate search|next|previous|applicant details)$/i;
+
+        const isInsideHiringPro = (el) => {
+            let cur = el;
+            let depth = 0;
+            while (cur && cur !== document.body && depth < 12) {
+                const r = cur.getBoundingClientRect();
+                if (r.width > 180 && r.width < vw * 0.45 && r.left < 80) {
+                    const head = (cur.textContent || '').slice(0, 140).toLowerCase();
+                    if (head.includes('hiring pro') && head.includes('chat')) return true;
+                }
+                cur = cur.parentElement;
+                depth++;
+            }
+            return false;
+        };
+
+        let detailsPanel = null;
+        const labels = Array.from(document.querySelectorAll('h1, h2, h3, h4, span, div, p')).filter(el => {
+            if (el.children.length > 1) return false;
+            const txt = (el.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+            const r = el.getBoundingClientRect();
+            return txt === 'applicant details' && r.width > 0 && r.top > -300 && r.top < 240 && r.left > vw * 0.22;
+        });
+        for (const label of labels) {
+            let cur = label.parentElement;
+            while (cur && cur !== document.body && cur !== document.documentElement) {
+                const r = cur.getBoundingClientRect();
+                if (r.left < vw * 0.20 || r.width > vw * 0.72) break;
+                if (r.width >= 280 && r.height >= vh * 0.45) detailsPanel = cur;
+                cur = cur.parentElement;
+            }
+            if (detailsPanel) break;
+        }
+        const maxLeftX = detailsPanel ? detailsPanel.getBoundingClientRect().left - 10 : vw * 0.78;
+
+        // Primary detector: Hiring Pro applicant cards anchored strictly by "Applied on:"
+        const appliedEls = Array.from(document.querySelectorAll('span, p, div, time')).filter(el => {
+            if (el.children.length > 2) return false;
+            if (el.closest('header, nav, [role="dialog"], .artdeco-modal, .msg-overlay-container, #msg-overlay')) return false;
+            if (detailsPanel && detailsPanel.contains(el)) return false;
+            if (isInsideHiringPro(el)) return false;
+            const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
+            if (txt.length < 10 || txt.length > 40) return false;
+            if (!/^applied\s+on\s*:/i.test(txt)) return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0 && r.top >= 95 && r.top <= vh - 5 && r.left < maxLeftX;
+        });
+
+        const cardRows = [];
+        const seenCards = new Set();
+        const seenSigs = new Set();
+
+        for (const appEl of appliedEls) {
+            const ar = appEl.getBoundingClientRect();
+            let card = null;
+            let cur = appEl.parentElement;
+            while (cur && cur !== document.body && cur !== document.documentElement) {
+                const style = window.getComputedStyle(cur);
+                if ((style.overflowY === 'auto' || style.overflowY === 'scroll' || style.overflowY === 'overlay') && cur.scrollHeight > cur.clientHeight + 10) break;
+                const r = cur.getBoundingClientRect();
+                if (r.height > 260) break;
+                const appliedMatches = (cur.textContent || '').match(/applied\s+on\s*:/gi);
+                if (appliedMatches && appliedMatches.length > 1) break;
+                if (r.width >= 240 && r.height >= 48 && r.height <= 240) {
+                    card = cur;
+                }
+                cur = cur.parentElement;
+            }
+            if (!card) card = appEl.parentElement;
+            if (!card || seenCards.has(card)) continue;
+            seenCards.add(card);
+
+            const cr = card.getBoundingClientRect();
+            if (cr.top > vh - 10 || cr.bottom < 100) continue;
+
+            const nameCandidates = Array.from(card.querySelectorAll('span, p, div, a, h1, h2, h3, strong')).filter(el => {
+                if (el === appEl || el.contains(appEl) || appEl.contains(el)) return false;
+                if (el.children.length > 3) return false;
+                const r = el.getBoundingClientRect();
+                if (r.width <= 0 || r.height <= 0) return false;
+                if (Math.abs(r.left - ar.left) > 130) return false;
+                if (r.bottom > ar.top + 14 || r.top < cr.top - 5) return false;
+                const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
+                if (txt.length < 2 || txt.length > 90) return false;
+                if (/^(applied|updated)\b/i.test(txt) || noise.test(txt)) return false;
+                return true;
+            });
+
+            nameCandidates.sort((a, b) => {
+                const fa = parseFloat(window.getComputedStyle(a).fontSize) || 14;
+                const fb = parseFloat(window.getComputedStyle(b).fontSize) || 14;
+                if (Math.abs(fa - fb) > 1.5) return fb - fa;
+                if (a.children.length !== b.children.length) return a.children.length - b.children.length;
+                const ta = (a.textContent || '').replace(/\s+/g, ' ').trim();
+                const tb = (b.textContent || '').replace(/\s+/g, ' ').trim();
+                return tb.length - ta.length;
+            });
+
+            const nameEl = nameCandidates[0] || null;
+            let name = nameEl ? (nameEl.textContent || '').replace(/\s+/g, ' ').trim() : '';
+            if (!name) {
+                const img = card.querySelector('img[alt]');
+                if (img && img.alt && img.alt.trim().length >= 2) {
+                    name = img.alt
+                        .replace(/^photo of\s+/i, '')
+                        .replace(/\s+is\s+(open\s+to\s+work|hiring)\b.*$/i, '')
+                        .trim();
+                }
+            }
+            if (!name) continue;
+
+            const targetEl = nameEl || appEl;
+            const tr = targetEl.getBoundingClientRect();
+            const link = card.tagName === 'A' ? card : card.querySelector('a[href*="/hiring/applicants/"]');
+            const href = link ? (link.getAttribute('href') || '').split('?')[0] : '';
+            const cardSnippet = (card.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 110).toLowerCase();
+            const rowSig = href || cardSnippet;
+            if (seenSigs.has(rowSig)) continue;
+            seenSigs.add(rowSig);
+
+            cardRows.push({
+                name,
+                rowSig,
+                x: Math.round(tr.left + Math.min(tr.width / 2, 75)),
+                y: Math.round(tr.top + tr.height / 2),
+                appX: Math.round(ar.left + Math.min(ar.width / 2, 60)),
+                appY: Math.round(ar.top + ar.height / 2),
+                top: Math.round(cr.top)
+            });
+        }
+
+        if (cardRows.length > 0) {
+            cardRows.sort((a, b) => a.top - b.top);
+            return cardRows;
+        }
+
+        // Fallback detector: classic LinkedIn Hiring list selectors
+        const rawEls = Array.from(document.querySelectorAll(
+            'a[href*="/hiring/applicants/"] span[aria-hidden="true"], .hiring-applicants__list-item .artdeco-entity-lockup__title span[aria-hidden="true"], .artdeco-entity-lockup__title strong, .artdeco-entity-lockup__title span[aria-hidden="true"]'
+        ));
+
+        const items = [];
+        for (const el of rawEls) {
+            if (el.closest('header, nav, [role="dialog"], .artdeco-modal, .msg-overlay-container, #msg-overlay')) continue;
+            if (detailsPanel && detailsPanel.contains(el)) continue;
+            if (isInsideHiringPro(el)) continue;
+            const r = el.getBoundingClientRect();
+            if (r.width <= 0 || r.height <= 0 || r.left > maxLeftX) continue;
+            if (r.top < 100 || r.top > vh - 5) continue;
+
+            const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
+            if (txt.length < 3 || txt.length > 90 || noise.test(txt)) continue;
+            if (/^(applied|updated)\b/i.test(txt) || /^\d+\/\d+$/.test(txt) || /^\d+$/.test(txt)) continue;
+            items.push({ el, r, txt });
+        }
+
+        const rows = [];
+        const seen = new Set();
+        for (const item of items.sort((a, b) => a.r.top - b.r.top)) {
+            const card = item.el.closest('a[href*="/hiring/applicants/"], li.hiring-applicants__list-item, li, div[role="row"], div[role="button"], div[tabindex]') || item.el.parentElement;
+            const link = (card && card.tagName === 'A' ? card : (card && card.querySelector ? card.querySelector('a[href*="/hiring/applicants/"]') : null));
+            const href = link ? (link.getAttribute('href') || '').split('?')[0] : '';
+            const cardSnippet = card ? (card.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 110).toLowerCase() : item.txt.toLowerCase();
+            const rowSig = href || cardSnippet;
+            if (seen.has(rowSig)) continue;
+            seen.add(rowSig);
+
+            rows.push({
+                name: item.txt,
+                rowSig,
+                x: Math.round(item.r.left + Math.min(item.r.width / 2, 75)),
+                y: Math.round(item.r.top + item.r.height / 2),
+                appX: Math.round(item.r.left + Math.min(item.r.width / 2, 75)),
+                appY: Math.round(item.r.top + item.r.height / 2),
+                top: Math.round(item.r.top)
+            });
+        }
+        return rows;
+    }).catch(() => []);
+}
+
+async function scrollInnerListStep(page, direction = 'down', fallbackPoint = null) {
+    const res = await page.evaluate((dir) => {
+        const vw = window.innerWidth;
+        const vh = window.innerHeight;
+
+        const isInsideHiringPro = (el) => {
+            let cur = el;
+            let depth = 0;
+            while (cur && cur !== document.body && depth < 12) {
+                const r = cur.getBoundingClientRect();
+                if (r.width > 180 && r.width < vw * 0.45 && r.left < 80) {
+                    const head = (cur.textContent || '').slice(0, 140).toLowerCase();
+                    if (head.includes('hiring pro') && head.includes('chat')) return true;
+                }
+                cur = cur.parentElement;
+                depth++;
+            }
+            return false;
+        };
+
+        let detailsPanel = null;
+        const labels = Array.from(document.querySelectorAll('h1, h2, h3, h4, span, div, p')).filter(el => {
+            if (el.children.length > 1) return false;
+            const txt = (el.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+            const r = el.getBoundingClientRect();
+            return txt === 'applicant details' && r.width > 0 && r.top > -300 && r.top < 240 && r.left > vw * 0.22;
+        });
+        for (const label of labels) {
+            let cur = label.parentElement;
+            while (cur && cur !== document.body && cur !== document.documentElement) {
+                const r = cur.getBoundingClientRect();
+                if (r.left < vw * 0.20 || r.width > vw * 0.72) break;
+                if (r.width >= 280 && r.height >= vh * 0.45) detailsPanel = cur;
+                cur = cur.parentElement;
+            }
+            if (detailsPanel) break;
+        }
+        const maxLeftX = detailsPanel ? detailsPanel.getBoundingClientRect().left - 10 : vw * 0.78;
+
+        let sampleEls = Array.from(document.querySelectorAll('span, p, div, time')).filter(el => {
+            if (el.children.length > 2) return false;
+            if (el.closest('header, nav, [role="dialog"], .artdeco-modal, .msg-overlay-container, #msg-overlay')) return false;
+            if (detailsPanel && detailsPanel.contains(el)) return false;
+            if (isInsideHiringPro(el)) return false;
+            const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
+            if (txt.length < 10 || txt.length > 40) return false;
+            if (!/^applied\s+on\s*:/i.test(txt)) return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0 && r.left < maxLeftX && r.top > 95;
+        });
+
+        if (sampleEls.length === 0) {
+            sampleEls = Array.from(document.querySelectorAll(
+                'a[href*="/hiring/applicants/"] span[aria-hidden="true"], .hiring-applicants__list-item .artdeco-entity-lockup__title span[aria-hidden="true"]'
+            )).filter(el => {
+                if (el.closest('header, nav, [role="dialog"], .artdeco-modal, .msg-overlay-container, #msg-overlay')) return false;
+                if (detailsPanel && detailsPanel.contains(el)) return false;
+                if (isInsideHiringPro(el)) return false;
+                const r = el.getBoundingClientRect();
+                return r.width > 0 && r.height > 0 && r.left < maxLeftX && r.top > 100;
+            });
+        }
+
+        const containerVotes = new Map();
+        for (const el of sampleEls) {
+            let cur = el.parentElement;
+            while (cur && cur !== document.body && cur !== document.documentElement) {
+                const style = window.getComputedStyle(cur);
+                const scrollableStyle = style.overflowY === 'auto' || style.overflowY === 'scroll' || style.overflowY === 'overlay';
+                const canScroll = scrollableStyle && cur.scrollHeight > cur.clientHeight + 10;
+                if (canScroll && cur.clientHeight >= 100 && cur.getBoundingClientRect().width > 180) {
+                    containerVotes.set(cur, (containerVotes.get(cur) || 0) + 1);
+                    break;
+                }
+                cur = cur.parentElement;
+            }
+        }
+
+        let inner = null;
+        let bestVotes = 0;
+        for (const [el, votes] of containerVotes.entries()) {
+            if (votes > bestVotes) {
+                bestVotes = votes;
+                inner = el;
+            }
+        }
+
+        if (!inner) {
+            return { found: false, moved: false, atBottom: true, before: 0, after: 0, scrollHeight: 0, wheelPoint: null };
+        }
+
+        const before = inner.scrollTop;
+        if (dir === 'top') {
+            inner.scrollTop = 0;
+        } else {
+            const step = Math.min(Math.max(Math.round(inner.clientHeight * 0.7), 220), 360);
+            inner.scrollTop = Math.min(inner.scrollHeight, inner.scrollTop + step);
+        }
+        inner.dispatchEvent(new Event('scroll', { bubbles: true }));
+
+        const after = inner.scrollTop;
+        const atBottom = (after + inner.clientHeight) >= (inner.scrollHeight - 12);
+        const cr = inner.getBoundingClientRect();
+        return {
+            found: true,
+            moved: Math.abs(after - before) > 4,
+            atBottom,
+            before: Math.round(before),
+            after: Math.round(after),
+            scrollHeight: Math.round(inner.scrollHeight),
+            wheelPoint: {
+                x: Math.round(cr.left + Math.min(cr.width * 0.4, 240)),
+                y: Math.round(cr.top + Math.min(cr.height / 2, 220))
+            }
+        };
+    }, direction).catch(() => ({ found: false, moved: false, atBottom: true, before: 0, after: 0, scrollHeight: 0, wheelPoint: null }));
+
+    if (direction === 'down') {
+        const pt = fallbackPoint || res.wheelPoint;
+        if (pt && pt.x > 0 && pt.y > 0) {
+            await page.mouse.move(pt.x, pt.y).catch(() => {});
+            await page.mouse.wheel({ deltaY: 420 }).catch(() => {});
+        }
+    }
+
+    return res;
+}
+
+async function clickLeftListRow(page, targetRowSig, targetName) {
+    const rows = await getLeftListRows(page);
+    const match = rows.find(r => r.rowSig === targetRowSig || r.name === targetName) || rows[0];
+    if (!match) return false;
+
+    const isSafeClickPoint = async (x, y) => {
+        return page.evaluate((px, py) => {
+            const el = document.elementFromPoint(px, py);
+            if (!el) return false;
+            if (el.closest('header, nav, .msg-overlay-container, #msg-overlay')) return false;
+            const a = el.closest('a[href]');
+            if (a) {
+                const href = (a.getAttribute('href') || '').toLowerCase();
+                if (href.includes('/jobs/view/') || href.includes('/company/') || href.includes('/school/') || href.includes('/in/')) {
+                    return false;
+                }
+            }
+            return true;
+        }, x, y).catch(() => false);
+    };
+
+    const waitPanelOpen = async (tries) => {
+        for (let i = 0; i < tries; i++) {
+            await new Promise(r => setTimeout(r, 400));
+            const curr = await getDetailsPanelCandidate(page);
+            if (curr.open && curr.name) return true;
+        }
+        return false;
+    };
+
+    // Attempt 1: click directly on the safe "Applied on:" label inside the row card
+    if (match.appX && match.appY && await isSafeClickPoint(match.appX, match.appY)) {
+        await new Promise(r => setTimeout(r, 150));
+        await page.mouse.click(match.appX, match.appY).catch(() => {});
+        if (await waitPanelOpen(8)) return true;
+    }
+
+    // Attempt 2: click on the candidate name if it is not an external link
+    if (await isSafeClickPoint(match.x, match.y)) {
+        await page.mouse.click(match.x, match.y).catch(() => {});
+        if (await waitPanelOpen(8)) return true;
+    }
+
+    // Attempt 3: direct JS click on the row card container (ignoring external links)
+    await page.evaluate((x, y) => {
+        const el = document.elementFromPoint(x, y);
+        if (!el || el.closest('header, nav')) return;
+        const a = el.closest('a[href]');
+        if (a && /(\/jobs\/view\/|\/company\/|\/school\/|\/in\/)/i.test(a.getAttribute('href') || '')) return;
+        const clickable = el.closest('[role="button"], [role="row"], li, div[tabindex]') || el;
+        if (typeof clickable.click === 'function') clickable.click();
+    }, match.appX || match.x, match.appY || match.y).catch(() => {});
+
+    return waitPanelOpen(8);
+}
+
+async function closeDetailsPanel(page) {
+    await scrollOuterPage(page, 'top');
+    await new Promise(r => setTimeout(r, 200));
+
+    for (let attempt = 0; attempt < 3; attempt++) {
+        const btns = await getPanelHeaderButtons(page);
+        if (!btns.foundPanel) return true;
+        if (btns.close) {
+            await page.mouse.click(btns.close.x, btns.close.y).catch(() => {});
+            await new Promise(r => setTimeout(r, 500));
+            const check = await getDetailsPanelCandidate(page);
+            if (!check.open) return true;
+            await page.evaluate((x, y) => {
+                const el = document.elementFromPoint(x, y);
+                const btn = el ? (el.closest('button, [role="button"]') || el) : null;
+                if (btn) btn.click();
+            }, btns.close.x, btns.close.y).catch(() => {});
+            await new Promise(r => setTimeout(r, 500));
+        }
+    }
+    const finalCheck = await getDetailsPanelCandidate(page);
+    return !finalCheck.open;
+}
+
+async function sweepInnerListForNextCandidate(page, pageProcessedNames, attemptedLeftRowSigs, prevKey) {
+    let noProgressRounds = 0;
+    let lastDiag = '';
+
+    for (let round = 0; round < 20; round++) {
+        if (!isHiringPageUrl(page.url())) break;
+        await scrollOuterPage(page, 'top');
+        const rows = await getLeftListRows(page);
+
+        const nextRow = rows.find(row => {
+            if (attemptedLeftRowSigs.has(row.rowSig)) return false;
+            for (const doneName of pageProcessedNames) {
+                if (namesRoughlyMatch(row.name, doneName)) return false;
+            }
+            return true;
+        });
+
+        if (nextRow) {
+            attemptedLeftRowSigs.add(nextRow.rowSig);
+            console.log(`-> Inner-list recovery found candidate: "${nextRow.name}". Opening...`);
+            const clicked = await clickLeftListRow(page, nextRow.rowSig, nextRow.name);
+            if (clicked) {
+                await scrollOuterPage(page, 'top');
+                const curr = await getDetailsPanelCandidate(page);
+                if (curr.open && curr.name && curr.key !== prevKey) {
+                    return { found: true, candidate: curr };
+                }
+            }
+            continue;
+        }
+
+        const beforeSig = rows.map(r => r.rowSig).join('|');
+        const anchorPt = rows.length > 0 ? { x: rows[rows.length - 1].x, y: rows[rows.length - 1].y } : null;
+        const scrollRes = await scrollInnerListStep(page, 'down', anchorPt);
+        await new Promise(r => setTimeout(r, 1000));
+
+        const afterRows = await getLeftListRows(page);
+        const afterSig = afterRows.map(r => r.rowSig).join('|');
+        const listChanged = afterSig !== beforeSig;
+
+        lastDiag = `rows=${afterRows.length}, innerScroller=${scrollRes.found} (${scrollRes.before}->${scrollRes.after}/${scrollRes.scrollHeight})`;
+
+        if (!scrollRes.moved && !listChanged) {
+            noProgressRounds++;
+            if (noProgressRounds >= 3) break;
+        } else {
+            noProgressRounds = 0;
+        }
+    }
+
+    console.log(`-> Inner-list recovery finished (${lastDiag || 'no rows detected'}).`);
+    return { found: false };
+}
+
+async function getListSignature(page) {
+    const rows = await getLeftListRows(page);
+    return rows.slice(0, 6).map(r => r.name).join('|');
+}
+
+async function clickFirstCandidateRow(page) {
+    for (let attempt = 0; attempt < 4; attempt++) {
+        await scrollOuterPage(page, 'top');
+        await scrollInnerListStep(page, 'top');
+        await new Promise(r => setTimeout(r, 700));
+
+        let rows = [];
+        for (let wait = 0; wait < 10; wait++) {
+            rows = await getLeftListRows(page);
+            if (rows.length > 0) break;
+            await new Promise(r => setTimeout(r, 500));
+        }
+
+        if (rows.length === 0) {
+            console.log(`-> Waiting for candidates on new page (attempt ${attempt + 1}/4)...`);
+            continue;
+        }
+
+        console.log(`-> Opening first candidate on new page: "${rows[0].name}"...`);
+        const opened = await clickLeftListRow(page, rows[0].rowSig, rows[0].name);
+        if (opened) return true;
+    }
+
+    return false;
+}
+
+async function detectCurrentPageNum(page, fallbackNum = 1) {
+    return page.evaluate((fallback) => {
+        const activeSelectors = [
+            'button[aria-current="page"]',
+            'button[aria-current="true"]',
+            '[aria-current="page"]',
+            '[aria-current="true"]',
+            '.artdeco-pagination__indicator--number.active button',
+            'li.active button'
+        ];
+        for (const sel of activeSelectors) {
+            const el = document.querySelector(sel);
+            if (!el || el.closest('header, [role="dialog"], .artdeco-modal')) continue;
+            const parsed = parseInt((el.textContent || '').trim(), 10);
+            if (!isNaN(parsed) && parsed > 0) return parsed;
+        }
+
+        const darkBtn = Array.from(document.querySelectorAll('button, a[href], [role="button"]')).find(el => {
+            if (el.closest('header, [role="dialog"], .artdeco-modal, .msg-overlay-container, #msg-overlay')) return false;
+            const r = el.getBoundingClientRect();
+            if (r.width <= 0 || r.height <= 0 || r.top < 180) return false;
+            if (!/^\d{1,3}$/.test((el.textContent || '').trim())) return false;
+            const bg = window.getComputedStyle(el).backgroundColor || '';
+            const m = bg.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);
+            if (!m) return false;
+            const alpha = m[4] !== undefined ? parseFloat(m[4]) : 1;
+            if (alpha < 0.5) return false;
+            return ((parseInt(m[1], 10) + parseInt(m[2], 10) + parseInt(m[3], 10)) / 3) < 90;
+        });
+        if (darkBtn) {
+            const parsed = parseInt((darkBtn.textContent || '').trim(), 10);
+            if (!isNaN(parsed) && parsed > 0) return parsed;
+        }
+        return fallback;
+    }, fallbackNum).catch(() => fallbackNum);
+}
+
+async function clickNextPagination(page, currentPageNum) {
+    const info = await page.evaluate((fallbackPageNum) => {
+        const vw = window.innerWidth;
+        const vh = window.innerHeight;
+
+        const tabEl = Array.from(document.querySelectorAll('a, button, span, div')).find(el => {
+            if (el.children.length > 1) return false;
+            return /^applicants\s*\(\d+\)$/i.test((el.textContent || '').replace(/\s+/g, ' ').trim());
+        });
+        const filterEl = Array.from(document.querySelectorAll('button')).find(el =>
+            /\(\d+\)/.test((el.textContent || '').trim()) && el.getBoundingClientRect().top < 260
+        );
+        const tabLabel = [
+            tabEl ? tabEl.textContent.replace(/\s+/g, ' ').trim() : '',
+            filterEl ? filterEl.textContent.replace(/\s+/g, ' ').trim() : ''
+        ].filter(Boolean).join(' | ');
+
+        let activeNum = fallbackPageNum;
+        let detectedActive = false;
+
+        const activeSelectors = [
+            'button[aria-current="page"]',
+            'button[aria-current="true"]',
+            '[aria-current="page"]',
+            '[aria-current="true"]',
+            '.artdeco-pagination__indicator--number.active button',
+            'li.active button'
+        ];
+        for (const sel of activeSelectors) {
+            const el = document.querySelector(sel);
+            if (!el) continue;
+            if (el.closest('header, [role="dialog"], .artdeco-modal, .msg-overlay-container, #msg-overlay')) continue;
+            const r = el.getBoundingClientRect();
+            if (r.width <= 0 || r.height <= 0 || r.top < 150) continue;
+            const parsed = parseInt((el.textContent || '').trim(), 10);
+            if (!isNaN(parsed) && parsed > 0) {
+                activeNum = parsed;
+                detectedActive = true;
+                break;
+            }
+        }
+
+        const usable = Array.from(document.querySelectorAll('button, a[href], [role="button"]')).filter(el => {
+            if (el.closest('header, [role="dialog"], .artdeco-modal, .msg-overlay-container, #msg-overlay')) return false;
+            const r = el.getBoundingClientRect();
+            if (r.width <= 0 || r.height <= 0 || r.top < 180) return false;
+            if (r.top > vh - 60 && r.left > vw * 0.72) return false;
+            if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+            return true;
+        });
+
+        if (!detectedActive) {
+            const darkBtn = usable.find(el => {
+                if (!/^\d{1,3}$/.test((el.textContent || '').trim())) return false;
+                const bg = window.getComputedStyle(el).backgroundColor || '';
+                const m = bg.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);
+                if (!m) return false;
+                const alpha = m[4] !== undefined ? parseFloat(m[4]) : 1;
+                if (alpha < 0.5) return false;
+                const brightness = (parseInt(m[1], 10) + parseInt(m[2], 10) + parseInt(m[3], 10)) / 3;
+                return brightness < 90;
+            });
+            if (darkBtn) {
+                const parsed = parseInt((darkBtn.textContent || '').trim(), 10);
+                if (!isNaN(parsed) && parsed > 0) {
+                    activeNum = parsed;
+                    detectedActive = true;
+                }
+            }
+        }
+
+        const nextTargetNum = String(activeNum + 1);
+
+        const pageLabels = usable
+            .map(el => (el.textContent || '').replace(/\s+/g, ' ').trim())
+            .filter(t => /^\d{1,3}$/.test(t) || /^next\b/i.test(t) || /^previous\b/i.test(t));
+
+        let nextBtn = usable.find(el => {
+            const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
+            const aria = (el.getAttribute('aria-label') || '').toLowerCase();
+            return txt === nextTargetNum || aria === `page ${nextTargetNum}`;
+        });
+
+        if (!nextBtn) {
+            nextBtn = usable.find(el => {
+                const txt = (el.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                const aria = (el.getAttribute('aria-label') || '').toLowerCase();
+                if (/(next step|next applicant|next question|next job)/.test(aria + ' ' + txt)) return false;
+                return txt === 'next' || aria === 'next' || aria.includes('next page') || aria.includes('view next');
+            });
+        }
+
+        if (nextBtn) {
+            nextBtn.scrollIntoView({ behavior: 'instant', block: 'center' });
+            const r = nextBtn.getBoundingClientRect();
+            nextBtn.click();
+            return {
+                clicked: true,
+                targetPage: activeNum + 1,
+                x: Math.round(r.left + r.width / 2),
+                y: Math.round(r.top + r.height / 2),
+                debug: `tab="${tabLabel}", active=${activeNum}, buttons=[${pageLabels.join(', ')}]`
+            };
+        }
+
+        return {
+            clicked: false,
+            targetPage: activeNum,
+            x: 0,
+            y: 0,
+            debug: `tab="${tabLabel}", active=${activeNum}, buttons=[${pageLabels.join(', ')}]`
+        };
+    }, currentPageNum).catch(() => ({ clicked: false, targetPage: currentPageNum, x: 0, y: 0, debug: 'eval-error' }));
+
+    return info;
 }
 
 async function clickModalDownloadButton(page) {
@@ -984,97 +1396,6 @@ async function clickModalDownloadButton(page) {
         }
         return { clicked: false, href: '' };
     }).catch(() => ({ clicked: false, href: '' }));
-}
-
-async function clickNextPagination(page, pane, currentPageNum) {
-    return page.evaluate((p, fallbackPageNum) => {
-        const vw = window.innerWidth;
-        const vh = window.innerHeight;
-
-        let detailsPanel = null;
-        const panelLabels = Array.from(document.querySelectorAll('h1, h2, h3, h4, span, div, p')).filter(el => {
-            if (el.children.length > 1) return false;
-            const txt = (el.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
-            if (txt !== 'applicant details') return false;
-            const r = el.getBoundingClientRect();
-            return r.width > 0 && r.height > 0 && r.top < 160 && r.left > vw * 0.22;
-        });
-        for (const label of panelLabels) {
-            let cur = label.parentElement;
-            while (cur && cur !== document.body && cur !== document.documentElement) {
-                const r = cur.getBoundingClientRect();
-                if (r.left < vw * 0.20 || r.width > vw * 0.72) break;
-                if (r.width >= 280 && r.height >= vh * 0.45) detailsPanel = cur;
-                cur = cur.parentElement;
-            }
-            if (detailsPanel) break;
-        }
-
-        // Detect current active page number
-        let activeNum = fallbackPageNum;
-        const activeSelectors = [
-            'button[aria-current="page"]',
-            'button[aria-current="true"]',
-            '[aria-current="page"]',
-            '[aria-current="true"]',
-            '.artdeco-pagination__indicator--number.active button',
-            'li.active button'
-        ];
-        for (const sel of activeSelectors) {
-            const el = document.querySelector(sel);
-            if (!el) continue;
-            if (detailsPanel && detailsPanel.contains(el)) continue;
-            const r = el.getBoundingClientRect();
-            if (r.width <= 0 || r.height <= 0 || r.top < 200) continue;
-            const parsed = parseInt((el.textContent || '').trim(), 10);
-            if (!isNaN(parsed) && parsed > 0) {
-                activeNum = parsed;
-                break;
-            }
-        }
-
-        const nextTargetNum = String(activeNum + 1);
-
-        // Search all visible pagination buttons outside header, modals, details panel, and Messaging dock
-        const pool = Array.from(document.querySelectorAll('button, a[href]')).filter(el => {
-            if (el.closest('header, [role="dialog"], .artdeco-modal')) return false;
-            if (detailsPanel && detailsPanel.contains(el)) return false;
-            const r = el.getBoundingClientRect();
-            if (r.width <= 0 || r.height <= 0 || r.top < 200) return false;
-            if (r.top > vh - 65 && r.left > vw * 0.65) return false;
-            return true;
-        });
-
-        const usable = pool.filter(el => {
-            if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
-            return true;
-        });
-
-        // Priority 1: exact next page number button
-        let nextBtn = usable.find(el => {
-            const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
-            const aria = (el.getAttribute('aria-label') || '').toLowerCase();
-            return txt === nextTargetNum || aria === `page ${nextTargetNum}`;
-        });
-
-        // Priority 2: explicit "Next" button
-        if (!nextBtn) {
-            nextBtn = usable.find(el => {
-                const txt = (el.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
-                const aria = (el.getAttribute('aria-label') || '').toLowerCase();
-                if (/(next step|next applicant|next question|next job)/.test(aria + ' ' + txt)) return false;
-                return txt === 'next' || aria === 'next' || aria.includes('next page') || aria.includes('view next');
-            });
-        }
-
-        if (nextBtn) {
-            nextBtn.scrollIntoView({ behavior: 'instant', block: 'center' });
-            nextBtn.click();
-            return { clicked: true, targetPage: activeNum + 1 };
-        }
-
-        return { clicked: false, targetPage: activeNum };
-    }, pane, currentPageNum).catch(() => ({ clicked: false, targetPage: currentPageNum }));
 }
 
 (async () => {
@@ -1128,7 +1449,7 @@ async function clickNextPagination(page, pane, currentPageNum) {
     let captureId = 0;
 
     const attachedPages = new WeakSet();
-    const savedFileHashes = new Map(); // sha256 -> sanitizedName
+    const savedFileHashes = new Map();
     const usedResumeUrls = new Set();
 
     const attachListeners = async (targetPage) => {
@@ -1223,14 +1544,14 @@ async function clickNextPagination(page, pane, currentPageNum) {
 
     console.log('\n======================================================');
     console.log('ACTION REQUIRED: Log into LinkedIn.');
-    console.log('1. Close the "Hiring Pro" left sidebar if you want more space.');
-    console.log('2. Open your job post -> Applicants -> click the first candidate.');
+    console.log('1. Close the "Hiring Pro" left sidebar for full candidate names.');
+    console.log('2. Open your job post -> Applicants -> click the FIRST candidate.');
     console.log('======================================================\n');
 
     const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
     await new Promise(resolve => {
         const ask = () => {
-            rl.question('Type "go" and press ENTER once you can see the applicant list: ', (ans) => {
+            rl.question('Type "go" and press ENTER once "Applicant details" is open: ', (ans) => {
                 if (ans.trim().toLowerCase() === 'go') {
                     rl.close();
                     resolve();
@@ -1243,14 +1564,13 @@ async function clickNextPagination(page, pane, currentPageNum) {
     });
 
     try {
-        console.log('>>> RUNNING V77 DUAL-SCROLL UNIVERSAL RESUME DOWNLOADER <<<');
-        await new Promise(r => setTimeout(r, 1200));
+        console.log('>>> RUNNING V82 UNIVERSAL RESUME DOWNLOADER <<<');
+        await new Promise(r => setTimeout(r, 1000));
 
         const allOpenPages = await browser.pages();
         for (const p of allOpenPages) {
             await attachListeners(p);
-            const u = p.url();
-            if (u.includes('/hiring/') || u.includes('applicants')) {
+            if (isHiringPageUrl(p.url())) {
                 page = p;
             }
         }
@@ -1263,32 +1583,36 @@ async function clickNextPagination(page, pane, currentPageNum) {
         await pageClient.send('Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {});
         await pageClient.send('Page.setWebLifecycleState', { state: 'active' }).catch(() => {});
 
-        // If user stayed on full-width Table view, click the first candidate to open split-screen
-        let pane = await findPaneGeometry(page);
-        if (pane.found && pane.isTableView) {
-            console.log('-> Table view detected. Clicking first candidate to open split-screen...');
-            const initialList = await getVisibleCandidates(page, pane);
-            if (initialList.length > 0) {
-                await clickCandidateInList(page, pane, initialList[0].key, initialList[0].name, 'mouse');
-                await new Promise(r => setTimeout(r, 3000));
-                pane = await findPaneGeometry(page);
-            }
-        }
-        const initialHeader = await getRightPaneHeader(page, pane.right);
-        console.log(`-> Layout detected: vw=${pane.viewportWidth}, pane=[${Math.round(pane.left)}..${Math.round(pane.right)}], hasRightPane=${pane.hasRightPane}, table=${pane.isTableView}, rightHeader="${initialHeader || 'none'}"`);
+        let lastHiringUrl = isHiringPageUrl(page.url()) ? page.url() : '';
 
         await scrollOuterPage(page, 'top');
-        await scrollListContainer(page, pane, 'top');
-        await new Promise(r => setTimeout(r, 800));
+        await new Promise(r => setTimeout(r, 400));
+
+        let currentCandidate = await getDetailsPanelCandidate(page);
+        if (!currentCandidate.open || !currentCandidate.name) {
+            console.log('-> "Applicant details" not open yet. Clicking first candidate automatically...');
+            const opened = await clickFirstCandidateRow(page);
+            if (!opened) {
+                console.log('-> Could not open Applicant details automatically. Please click the first candidate and re-run.');
+                return;
+            }
+            currentCandidate = await getDetailsPanelCandidate(page);
+        }
+
+        let currentPageNum = await detectCurrentPageNum(page, 1);
+        console.log(`-> Starting on Page ${currentPageNum} from: "${currentCandidate.name}"`);
 
         const processedKeys = new Set();
+        const pageProcessedNames = new Set();
+        const attemptedLeftRowSigs = new Set();
+        let pageProcessedCount = 0;
+
         let totalProcessed = 0;
         let totalSaved = 0;
         let totalSkipped = 0;
         let totalDuplicates = 0;
         let totalFailed = 0;
-        let currentPageNum = 1;
-        let stuckScrollCount = 0;
+        let consecutiveRepeatHits = 0;
 
         while (true) {
             try {
@@ -1297,7 +1621,6 @@ async function clickNextPagination(page, pane, currentPageNum) {
                 await pageClient.send('Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {});
                 await pageClient.send('Page.setWebLifecycleState', { state: 'active' }).catch(() => {});
 
-                // Close extra tabs from prior download attempts
                 const openTabs = await browser.pages();
                 for (const p of openTabs) {
                     if (p !== page) await p.close().catch(() => {});
@@ -1308,454 +1631,441 @@ async function clickNextPagination(page, pane, currentPageNum) {
                     await new Promise(r => setTimeout(r, 2000));
                 }
 
+                const onHiring = await ensureOnHiringPage(page, lastHiringUrl);
+                if (!onHiring) {
+                    console.log('-> Unable to stay on LinkedIn Hiring Applicants page. Stopping.');
+                    break;
+                }
+                lastHiringUrl = page.url();
+
                 await closeOpenModals(page);
+                await scrollOuterPage(page, 'top');
 
-                pane = await findPaneGeometry(page);
-                const visibleCandidates = await getVisibleCandidates(page, pane);
-                const nextCandidate = visibleCandidates.find(c => !processedKeys.has(c.key));
-
-                if (!nextCandidate) {
-                    const scrollRes = await scrollListContainer(page, pane, 'step');
-                    await new Promise(r => setTimeout(r, 900));
-
-                    if (scrollRes.moved && !scrollRes.atBottom) {
-                        stuckScrollCount = 0;
-                        continue;
+                currentCandidate = await getDetailsPanelCandidate(page);
+                if (!currentCandidate.open || !currentCandidate.name) {
+                    console.log('-> Applicant details closed unexpectedly. Searching left list for next candidate...');
+                    const recovered = await sweepInnerListForNextCandidate(page, pageProcessedNames, attemptedLeftRowSigs, '');
+                    if (recovered.found) {
+                        currentCandidate = recovered.candidate;
+                    } else {
+                        break;
                     }
+                }
 
-                    // Re-check once after scrolling the inner list
-                    const afterScrollPane = await findPaneGeometry(page);
-                    const afterScrollList = await getVisibleCandidates(page, afterScrollPane);
-                    if (afterScrollList.some(c => !processedKeys.has(c.key))) {
-                        stuckScrollCount = 0;
-                        continue;
-                    }
+                const candidateName = currentCandidate.name;
+                const candidateKey = currentCandidate.key || candidateName.toLowerCase();
 
-                    if (stuckScrollCount < 1) {
-                        stuckScrollCount++;
-                        await scrollListContainer(page, afterScrollPane, 'bottom');
-                        await new Promise(r => setTimeout(r, 1000));
-                        continue;
-                    }
+                if (!processedKeys.has(candidateKey)) {
+                    consecutiveRepeatHits = 0;
+                    processedKeys.add(candidateKey);
+                    pageProcessedNames.add(candidateName);
+                    pageProcessedCount++;
+                    totalProcessed++;
 
-                    stuckScrollCount = 0;
-                    const pageSigBefore = afterScrollList.map(c => c.key).join('|');
-                    const urlBeforeNav = page.url();
+                    const sanitizedName = cleanFileName(candidateName);
+                    const existing = findExistingResume(downloadPath, sanitizedName);
+                    if (existing.exists) {
+                        savedFileHashes.set(existing.hash, sanitizedName);
+                        totalSkipped++;
+                        console.log(`[P${currentPageNum} #${pageProcessedCount}] Skipping ${candidateName} (Already downloaded: ${sanitizedName}${existing.ext})`);
+                    } else {
+                        console.log(`\n[P${currentPageNum} #${pageProcessedCount}] Processing candidate #${totalProcessed}: ${candidateName}`);
+                        await scrollDetailsPanelTop(page);
+                        await new Promise(r => setTimeout(r, 350));
 
-                    // Inner list finished: scroll OUTER page down so pagination (1 2 3 ... Next >) is visible
-                    await scrollOuterPage(page, 'bottom');
-                    await new Promise(r => setTimeout(r, 700));
+                        let resumeBtn = { found: false };
+                        for (let attempt = 0; attempt < 5; attempt++) {
+                            resumeBtn = await findResumeButtonInPanel(page);
+                            if (resumeBtn.found) break;
+                            await new Promise(r => setTimeout(r, 350));
+                        }
 
-                    const navPane = await findPaneGeometry(page);
-                    const navRes = await clickNextPagination(page, navPane, currentPageNum);
+                        if (!resumeBtn.found) {
+                            console.log('-> No attached resume found for this candidate. Moving on.');
+                            totalFailed++;
+                        } else {
+                            captureId++;
+                            validResumeBuf = null;
+                            validResumeExt = null;
+                            validResumeUrl = null;
+                            extractedCdnUrls.clear();
+                            captureActive = true;
 
-                    if (navRes.clicked) {
-                        console.log(`\n=== Moving to Page ${navRes.targetPage} ===`);
-                        currentPageNum = navRes.targetPage;
-                        let pageChanged = false;
-                        for (let w = 0; w < 24; w++) {
-                            await new Promise(r => setTimeout(r, 500));
-                            const newPane = await findPaneGeometry(page);
-                            const newList = await getVisibleCandidates(page, newPane);
-                            const pageSigAfter = newList.map(c => c.key).join('|');
-                            if (newList.length > 0 && pageSigAfter !== pageSigBefore) {
-                                pageChanged = true;
-                                break;
+                            const perfMark = await page.evaluate(() => performance.now()).catch(() => 0);
+                            if (resumeBtn.href && isLikelyResumeUrl(resumeBtn.href) && !usedResumeUrls.has(resumeBtn.href)) {
+                                extractedCdnUrls.add(resumeBtn.href);
                             }
-                        }
 
-                        // If LinkedIn showed its blank error/empty screen after changing URL, reload once
-                        if (!pageChanged && page.url() !== urlBeforeNav) {
-                            console.log('-> Blank page detected on pagination. Reloading once to recover...');
-                            await page.reload({ waitUntil: 'networkidle2' }).catch(() => {});
-                            await new Promise(r => setTimeout(r, 2500));
-                            const retryPane = await findPaneGeometry(page);
-                            const retryList = await getVisibleCandidates(page, retryPane);
-                            const retrySig = retryList.map(c => c.key).join('|');
-                            if (retryList.length > 0 && retrySig !== pageSigBefore) {
-                                pageChanged = true;
+                            const filesBefore = new Set(fs.readdirSync(downloadPath));
+                            const downloadStartTime = Date.now();
+                            console.log(`-> Clicking "${resumeBtn.label}" (${resumeBtn.source} @ ${resumeBtn.x},${resumeBtn.y})...`);
+
+                            await new Promise(r => setTimeout(r, 150));
+                            await page.mouse.click(resumeBtn.x, resumeBtn.y).catch(() => {});
+                            await new Promise(r => setTimeout(r, 1600));
+
+                            const checkActivity = async () => {
+                                const allP = await browser.pages();
+                                const modalOpen = await page.evaluate(() => {
+                                    return Array.from(document.querySelectorAll('[role="dialog"], .artdeco-modal, [data-test-modal]'))
+                                        .some(d => {
+                                            if ((d.textContent || '').slice(0, 200).toLowerCase().includes('applicant details')) return false;
+                                            const r = d.getBoundingClientRect();
+                                            return r.width > 120 && r.height > 120;
+                                        });
+                                }).catch(() => false);
+                                return {
+                                    modalOpen,
+                                    newTab: allP.length > 1,
+                                    hasBuf: Boolean(validResumeBuf),
+                                    hasUrl: extractedCdnUrls.size > 0
+                                };
+                            };
+
+                            let act = await checkActivity();
+                            if (!act.modalOpen && !act.newTab && !act.hasBuf && !act.hasUrl) {
+                                await page.evaluate((x, y) => {
+                                    const el = document.elementFromPoint(x, y);
+                                    const clickable = el ? (el.closest('a, button, [role="button"]') || el) : null;
+                                    if (clickable && typeof clickable.click === 'function') clickable.click();
+                                }, resumeBtn.x, resumeBtn.y).catch(() => {});
+                                await new Promise(r => setTimeout(r, 2200));
+                                act = await checkActivity();
+                            } else {
+                                await new Promise(r => setTimeout(r, 1400));
+                                act = await checkActivity();
                             }
-                        }
 
-                        if (pageChanged) {
-                            await scrollOuterPage(page, 'top');
-                            await new Promise(r => setTimeout(r, 400));
-                            const newPane = await findPaneGeometry(page);
-                            await scrollListContainer(page, newPane, 'top');
-                            await new Promise(r => setTimeout(r, 1000));
-                            continue;
+                            const allPages = await browser.pages();
+                            for (const p of allPages) await attachListeners(p);
+
+                            const activeTargetPage = allPages.find(p => p !== page && (isLikelyResumeUrl(p.url()) || p.url().includes('licdn') || p.url().includes('linkedin'))) || page;
+                            if (activeTargetPage !== page && isLikelyResumeUrl(activeTargetPage.url()) && !usedResumeUrls.has(activeTargetPage.url())) {
+                                extractedCdnUrls.add(activeTargetPage.url());
+                            }
+
+                            for (const ctx of [page, activeTargetPage]) {
+                                for (const frame of ctx.frames()) {
+                                    try {
+                                        const fUrl = frame.url();
+                                        if (isLikelyResumeUrl(fUrl) && !usedResumeUrls.has(fUrl)) {
+                                            extractedCdnUrls.add(fUrl);
+                                        }
+
+                                        const allowFullDoc = (ctx !== page);
+                                        const frameUrls = await frame.evaluate((sinceMs, scanWholeDoc) => {
+                                            const urls = [];
+                                            try {
+                                                const entries = performance.getEntriesByType('resource') || [];
+                                                for (const e of entries) {
+                                                    if (e.startTime >= sinceMs - 50 && e.name) urls.push(e.name);
+                                                }
+                                            } catch (err) {}
+
+                                            const roots = Array.from(document.querySelectorAll('[role="dialog"], .artdeco-modal, [data-test-modal]'))
+                                                .filter(d => !(d.textContent || '').slice(0, 200).toLowerCase().includes('applicant details'));
+                                            let scanList = roots;
+
+                                            if (scanList.length === 0 && !scanWholeDoc) {
+                                                const vw = window.innerWidth;
+                                                const vh = window.innerHeight;
+                                                const labels = Array.from(document.querySelectorAll('h1, h2, h3, h4, span, div, p')).filter(el => {
+                                                    if (el.children.length > 1) return false;
+                                                    const txt = (el.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                                                    const r = el.getBoundingClientRect();
+                                                    return txt === 'applicant details' && r.width > 0 && r.top > -300 && r.top < 240 && r.left > vw * 0.22;
+                                                });
+                                                for (const label of labels) {
+                                                    let best = null;
+                                                    let cur = label.parentElement;
+                                                    while (cur && cur !== document.body && cur !== document.documentElement) {
+                                                        const r = cur.getBoundingClientRect();
+                                                        if (r.left < vw * 0.20 || r.width > vw * 0.72) break;
+                                                        if (r.width >= 280 && r.height >= vh * 0.45) best = cur;
+                                                        cur = cur.parentElement;
+                                                    }
+                                                    if (best) {
+                                                        scanList = [best];
+                                                        break;
+                                                    }
+                                                }
+                                            } else if (scanList.length === 0 && scanWholeDoc) {
+                                                scanList = [document];
+                                            }
+
+                                            for (const root of scanList) {
+                                                const els = root.querySelectorAll ? root.querySelectorAll('iframe, embed, object, a[href]') : [];
+                                                for (const el of els) {
+                                                    if (el.src) urls.push(el.src);
+                                                    if (el.data) urls.push(el.data);
+                                                    if (el.href) urls.push(el.href);
+                                                }
+                                            }
+                                            return urls;
+                                        }, perfMark, allowFullDoc).catch(() => []);
+
+                                        for (const u of frameUrls) {
+                                            if (isLikelyResumeUrl(u) && !usedResumeUrls.has(u)) {
+                                                extractedCdnUrls.add(u);
+                                            }
+                                        }
+                                    } catch (e) {}
+                                }
+                            }
+
+                            let savedSuccess = false;
+                            let duplicateBlocked = false;
+
+                            const trySaveBuffer = (buf, srcUrl, label) => {
+                                if (!buf) return false;
+                                const ext = detectResumeExt(buf);
+                                if (!ext) return false;
+
+                                const hash = getBufferHash(buf);
+                                const shortUrl = srcUrl ? ` [${srcUrl.split('?')[0].slice(0, 80)}]` : '';
+                                if (savedFileHashes.has(hash)) {
+                                    duplicateBlocked = true;
+                                    console.log(`-> DUPLICATE SKIPPED (${label}): Matches ${savedFileHashes.get(hash)}${shortUrl}`);
+                                    return false;
+                                }
+
+                                savedFileHashes.set(hash, sanitizedName);
+                                if (srcUrl && srcUrl.length > 10) usedResumeUrls.add(srcUrl);
+
+                                const outPath = path.join(downloadPath, `${sanitizedName}${ext}`);
+                                fs.writeFileSync(outPath, buf);
+                                totalSaved++;
+                                console.log(`-> SUCCESS! Saved ${sanitizedName}${ext} (${Math.round(buf.length / 1024)} KB) via ${label}${shortUrl}`);
+                                return true;
+                            };
+
+                            if (validResumeBuf && trySaveBuffer(validResumeBuf, validResumeUrl, 'network')) {
+                                savedSuccess = true;
+                            }
+
+                            if (!savedSuccess && extractedCdnUrls.size > 0) {
+                                const cookies = await activeTargetPage.cookies().catch(() => []);
+                                const cookieHeader = cookies.map(c => `${c.name}=${c.value}`).join('; ');
+                                const ua = await activeTargetPage.evaluate(() => navigator.userAgent).catch(() => 'Mozilla/5.0');
+
+                                const urlList = Array.from(extractedCdnUrls).filter(u => !usedResumeUrls.has(u));
+                                for (const u of urlList) {
+                                    let buf = null;
+                                    if (u.startsWith('blob:')) {
+                                        for (const frame of activeTargetPage.frames()) {
+                                            buf = await fetchBufferInContext(frame, u);
+                                            if (buf) break;
+                                        }
+                                        if (!buf && activeTargetPage !== page) {
+                                            for (const frame of page.frames()) {
+                                                buf = await fetchBufferInContext(frame, u);
+                                                if (buf) break;
+                                            }
+                                        }
+                                    } else {
+                                        buf = await fetchBufferInContext(activeTargetPage, u);
+                                        if (!buf) buf = await downloadBuffer(u, cookieHeader, ua);
+                                    }
+
+                                    if (buf && trySaveBuffer(buf, u, u.startsWith('blob:') ? 'blob-fetch' : 'url-fetch')) {
+                                        savedSuccess = true;
+                                        break;
+                                    }
+                                }
+                            }
+
+                            if (!savedSuccess) {
+                                const modalDl = await clickModalDownloadButton(page);
+                                if (modalDl.clicked && modalDl.href && isLikelyResumeUrl(modalDl.href) && !usedResumeUrls.has(modalDl.href)) {
+                                    const buf = await fetchBufferInContext(page, modalDl.href);
+                                    if (buf && trySaveBuffer(buf, modalDl.href, 'modal-link')) {
+                                        savedSuccess = true;
+                                    }
+                                }
+
+                                if (!savedSuccess) {
+                                    for (let waitStep = 0; waitStep < 26; waitStep++) {
+                                        await new Promise(r => setTimeout(r, 500));
+                                        try {
+                                            const currentFiles = fs.readdirSync(downloadPath);
+                                            const isDownloading = currentFiles.some(f => /\.(crdownload|tmp|opdownload)$/i.test(f));
+
+                                            const completed = currentFiles
+                                                .filter(f => !filesBefore.has(f) && !/\.(crdownload|tmp|opdownload)$/i.test(f) && !f.startsWith('.'))
+                                                .map(f => {
+                                                    const full = path.join(downloadPath, f);
+                                                    const stat = fs.statSync(full);
+                                                    return { name: f, full, time: stat.mtime.getTime(), size: stat.size };
+                                                })
+                                                .filter(f => f.size >= 1024 && f.time >= downloadStartTime - 3000)
+                                                .sort((a, b) => b.time - a.time);
+
+                                            if (completed.length > 0) {
+                                                const newest = completed[0];
+                                                const nativeBuf = fs.readFileSync(newest.full);
+                                                const detectedExt = detectResumeExt(nativeBuf);
+                                                const fileExt = path.extname(newest.name).toLowerCase();
+                                                const finalExt = detectedExt || (['.pdf', '.docx', '.doc'].includes(fileExt) ? fileExt : null);
+
+                                                if (!finalExt) {
+                                                    fs.unlinkSync(newest.full);
+                                                    continue;
+                                                }
+
+                                                const hash = getBufferHash(nativeBuf);
+                                                if (savedFileHashes.has(hash)) {
+                                                    fs.unlinkSync(newest.full);
+                                                    duplicateBlocked = true;
+                                                    console.log(`-> DUPLICATE SKIPPED (native download): Matches ${savedFileHashes.get(hash)}`);
+                                                    break;
+                                                }
+
+                                                savedFileHashes.set(hash, sanitizedName);
+                                                const outPath = path.join(downloadPath, `${sanitizedName}${finalExt}`);
+                                                if (newest.full !== outPath) {
+                                                    if (fs.existsSync(outPath)) fs.unlinkSync(outPath);
+                                                    fs.renameSync(newest.full, outPath);
+                                                }
+                                                totalSaved++;
+                                                console.log(`-> SUCCESS! Saved ${sanitizedName}${finalExt} (${Math.round(newest.size / 1024)} KB) via native-download`);
+                                                savedSuccess = true;
+                                                break;
+                                            }
+
+                                            if (!isDownloading && waitStep >= (modalDl.clicked ? 12 : 4)) break;
+                                        } catch (e) {}
+                                    }
+                                }
+                            }
+
+                            captureActive = false;
+
+                            try {
+                                const filesAfter = fs.readdirSync(downloadPath);
+                                for (const f of filesAfter) {
+                                    if (!filesBefore.has(f) && !f.startsWith(`${sanitizedName}.`) && /^\d{10,16}\.(pdf|docx?)$/i.test(f)) {
+                                        try { fs.unlinkSync(path.join(downloadPath, f)); } catch (e) {}
+                                    }
+                                }
+                            } catch (e) {}
+
+                            if (!savedSuccess) {
+                                if (duplicateBlocked) totalDuplicates++;
+                                else totalFailed++;
+                                console.log(`-> Failed for ${candidateName} (modal=${act.modalOpen}, tab=${act.newTab}, urls=${extractedCdnUrls.size}, dup=${duplicateBlocked})`);
+                            }
+
+                            const afterPages = await browser.pages();
+                            for (const p of afterPages) {
+                                if (p !== page) await p.close().catch(() => {});
+                            }
+                            await closeOpenModals(page);
                         }
-                        console.log('-> Next page is empty or unchanged (check if a filter like "In Review" is hiding the remaining applicants). Stopping.');
                     }
+                } else {
+                    consecutiveRepeatHits++;
+                }
 
+                // Step 1: Try the '>' arrow inside Applicant details
+                const adv = await advanceWithNextArrow(page, candidateKey, candidateName);
+                if (adv.moved && adv.candidate) {
+                    if (!processedKeys.has(adv.candidate.key)) {
+                        consecutiveRepeatHits = 0;
+                        continue;
+                    }
+                    if (consecutiveRepeatHits < 2) {
+                        consecutiveRepeatHits++;
+                        continue;
+                    }
+                }
+
+                // Step 2: Close Applicant details to uncover the pagination bar
+                console.log(`\n-> End of Page ${currentPageNum} reached after ${pageProcessedCount} candidates (${adv.reason || 'repeat'}). Closing details panel...`);
+                const closedOk = await closeDetailsPanel(page);
+                await new Promise(r => setTimeout(r, 600));
+
+                // Step 3: Only sweep the inner list if '>' failed unexpectedly mid-page (NOT when disabled at page end)
+                if (adv.reason !== 'disabled' && pageProcessedCount < 30) {
+                    const sweep = await sweepInnerListForNextCandidate(page, pageProcessedNames, attemptedLeftRowSigs, candidateKey);
+                    if (sweep.found) {
+                        consecutiveRepeatHits = 0;
+                        continue;
+                    }
+                }
+
+                // Guard against accidental navigation before paginating
+                if (!(await ensureOnHiringPage(page, lastHiringUrl))) break;
+
+                // Step 4: Scroll outer page down and move to the next page
+                console.log(`-> Page ${currentPageNum} complete (${pageProcessedCount} candidates processed, panelClosed=${closedOk}). Checking pagination...`);
+                const sigBefore = await getListSignature(page);
+                const urlBefore = page.url();
+
+                await scrollOuterPage(page, 'bottom');
+                await new Promise(r => setTimeout(r, 800));
+
+                const navRes = await clickNextPagination(page, currentPageNum);
+                console.log(`-> Pagination scan: ${navRes.debug}`);
+
+                if (!navRes.clicked) {
                     console.log('\n======================================================');
                     console.log(`DONE! Processed: ${totalProcessed} | Saved: ${totalSaved} | Already existed: ${totalSkipped} | Duplicates blocked: ${totalDuplicates} | Failed/No resume: ${totalFailed}`);
                     console.log('======================================================');
                     break;
                 }
 
-                stuckScrollCount = 0;
-                const candidateName = nextCandidate.name;
-                const candidateKey = nextCandidate.key;
-                processedKeys.add(candidateKey);
-                totalProcessed++;
+                console.log(`\n=== Moving to Page ${navRes.targetPage} ===`);
+                currentPageNum = navRes.targetPage;
+                pageProcessedNames.clear();
+                attemptedLeftRowSigs.clear();
+                pageProcessedCount = 0;
+                consecutiveRepeatHits = 0;
 
-                const sanitizedName = cleanFileName(candidateName);
-                const existing = findExistingResume(downloadPath, sanitizedName);
-                if (existing.exists) {
-                    savedFileHashes.set(existing.hash, sanitizedName);
-                    totalSkipped++;
-                    console.log(`Skipping candidate #${totalProcessed}: ${candidateName} (Already downloaded: ${sanitizedName}${existing.ext})`);
-                    continue;
-                }
-
-                console.log(`\nProcessing candidate #${totalProcessed}: ${candidateName}`);
-
-                const prevHeader = await getRightPaneHeader(page, pane.right);
-                const prevUrl = page.url();
-
-                // Click candidate and strictly verify right pane updated to match
-                let rightPaneMatched = false;
-                const clickModes = ['mouse', 'js-card', 'js-span'];
-                for (let tryIdx = 0; tryIdx < clickModes.length; tryIdx++) {
-                    await clickCandidateInList(page, pane, candidateKey, candidateName, clickModes[tryIdx]);
-
-                    for (let w = 0; w < 8; w++) {
-                        await new Promise(r => setTimeout(r, 450));
-                        const currHeader = await getRightPaneHeader(page, pane.right);
-                        const currUrl = page.url();
-
-                        const nameOk = namesMatch(currHeader, candidateName);
-                        const wasSameName = namesMatch(prevHeader, candidateName);
-                        const urlChanged = currUrl !== prevUrl;
-
-                        if (nameOk && (!wasSameName || urlChanged || totalProcessed === 1)) {
-                            rightPaneMatched = true;
-                            break;
-                        }
+                let pageChanged = false;
+                for (let w = 0; w < 24; w++) {
+                    await new Promise(r => setTimeout(r, 500));
+                    if (w === 5 && navRes.x > 0 && navRes.y > 0) {
+                        await page.mouse.click(navRes.x, navRes.y).catch(() => {});
                     }
-
-                    if (rightPaneMatched) break;
-                }
-
-                if (!rightPaneMatched) {
-                    const currHeader = await getRightPaneHeader(page, pane.right);
-                    console.log(`-> WARNING: Right pane stayed on "${currHeader || 'unknown'}" instead of "${candidateName}". Skipping to prevent mismatch.`);
-                    totalFailed++;
-                    continue;
-                }
-
-                await new Promise(r => setTimeout(r, 600));
-                await scrollRightPane(page, pane, 'top');
-
-                let resumeBtn = { found: false };
-                for (let attempt = 0; attempt < 8; attempt++) {
-                    resumeBtn = await findResumeButton(page, pane, candidateKey, candidateName);
-                    if (resumeBtn.found) break;
-                    if (attempt === 2 || attempt === 4) {
-                        await scrollRightPane(page, pane, 'down');
+                    const sigAfter = await getListSignature(page);
+                    if (sigAfter && sigAfter !== sigBefore) {
+                        pageChanged = true;
+                        break;
                     }
-                    await new Promise(r => setTimeout(r, 350));
                 }
 
-                if (!resumeBtn.found) {
-                    console.log('-> No attached resume button found for this candidate. Skipping.');
-                    totalFailed++;
-                    continue;
-                }
-
-                // Start fresh capture window strictly right before clicking Resume
-                captureId++;
-                validResumeBuf = null;
-                validResumeExt = null;
-                validResumeUrl = null;
-                extractedCdnUrls.clear();
-                captureActive = true;
-
-                const perfMark = await page.evaluate(() => performance.now()).catch(() => 0);
-                if (resumeBtn.href && isLikelyResumeUrl(resumeBtn.href) && !usedResumeUrls.has(resumeBtn.href)) {
-                    extractedCdnUrls.add(resumeBtn.href);
-                }
-
-                const filesBefore = new Set(fs.readdirSync(downloadPath));
-                const downloadStartTime = Date.now();
-                console.log(`-> Clicking "${resumeBtn.label}" (${resumeBtn.source} @ ${resumeBtn.x},${resumeBtn.y})...`);
-
-                await new Promise(r => setTimeout(r, 200));
-                const hitClickable = await page.evaluate((x, y) => {
-                    const el = document.elementFromPoint(x, y);
-                    return Boolean(el && el.closest('a, button, [role="button"]'));
-                }, resumeBtn.x, resumeBtn.y).catch(() => false);
-
-                if (hitClickable) {
-                    await page.mouse.click(resumeBtn.x, resumeBtn.y).catch(() => {});
-                } else {
-                    console.log('-> WARNING: Target button is covered by an overlay; skipping fallback DOM click.');
-                }
-
-                await new Promise(r => setTimeout(r, 1800));
-
-                const checkActivity = async () => {
-                    const allP = await browser.pages();
-                    const modalOpen = await page.evaluate(() => {
-                        return Array.from(document.querySelectorAll('[role="dialog"], .artdeco-modal, [data-test-modal]'))
-                            .some(d => {
-                                const r = d.getBoundingClientRect();
-                                return r.width > 120 && r.height > 120;
-                            });
-                    }).catch(() => false);
-                    return {
-                        modalOpen,
-                        newTab: allP.length > 1,
-                        hasBuf: Boolean(validResumeBuf),
-                        hasUrl: extractedCdnUrls.size > 0
-                    };
-                };
-
-                let act = await checkActivity();
-                if (!act.modalOpen && !act.newTab && !act.hasBuf && !act.hasUrl) {
-                    // Fallback: single JS click directly on the visible element at resumeBtn coords
-                    await page.evaluate((x, y) => {
-                        const el = document.elementFromPoint(x, y);
-                        const clickable = el ? (el.closest('a, button, [role="button"]') || el) : null;
-                        if (clickable && typeof clickable.click === 'function') clickable.click();
-                    }, resumeBtn.x, resumeBtn.y).catch(() => {});
+                if (!pageChanged && page.url() !== urlBefore) {
+                    console.log('-> Blank page detected on pagination. Reloading once to recover...');
+                    await page.reload({ waitUntil: 'networkidle2' }).catch(() => {});
                     await new Promise(r => setTimeout(r, 2500));
-                    act = await checkActivity();
-                } else {
-                    await new Promise(r => setTimeout(r, 2000));
-                    act = await checkActivity();
-                }
-
-                // Collect URLs from performance timeline, new tabs, and scoped drawer/modal
-                const allPages = await browser.pages();
-                for (const p of allPages) await attachListeners(p);
-
-                const activeTargetPage = allPages.find(p => p !== page && (isLikelyResumeUrl(p.url()) || p.url().includes('licdn') || p.url().includes('linkedin'))) || page;
-                if (activeTargetPage !== page && isLikelyResumeUrl(activeTargetPage.url()) && !usedResumeUrls.has(activeTargetPage.url())) {
-                    extractedCdnUrls.add(activeTargetPage.url());
-                }
-
-                for (const ctx of [page, activeTargetPage]) {
-                    for (const frame of ctx.frames()) {
-                        try {
-                            const fUrl = frame.url();
-                            if (isLikelyResumeUrl(fUrl) && !usedResumeUrls.has(fUrl)) {
-                                extractedCdnUrls.add(fUrl);
-                            }
-
-                            const allowFullDoc = (ctx !== page);
-                            const frameUrls = await frame.evaluate((sinceMs, scanWholeDoc) => {
-                                const urls = [];
-                                try {
-                                    const entries = performance.getEntriesByType('resource') || [];
-                                    for (const e of entries) {
-                                        if (e.startTime >= sinceMs - 50 && e.name) urls.push(e.name);
-                                    }
-                                } catch (err) {}
-
-                                const roots = Array.from(document.querySelectorAll('[role="dialog"], .artdeco-modal, [data-test-modal]'));
-                                let scanList = roots;
-
-                                if (scanList.length === 0 && !scanWholeDoc) {
-                                    const vw = window.innerWidth;
-                                    const vh = window.innerHeight;
-                                    const labels = Array.from(document.querySelectorAll('h1, h2, h3, h4, span, div, p')).filter(el => {
-                                        if (el.children.length > 1) return false;
-                                        const txt = (el.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
-                                        const r = el.getBoundingClientRect();
-                                        return txt === 'applicant details' && r.width > 0 && r.top < 160 && r.left > vw * 0.22;
-                                    });
-                                    for (const label of labels) {
-                                        let best = null;
-                                        let cur = label.parentElement;
-                                        while (cur && cur !== document.body && cur !== document.documentElement) {
-                                            const r = cur.getBoundingClientRect();
-                                            if (r.left < vw * 0.20 || r.width > vw * 0.72) break;
-                                            if (r.width >= 280 && r.height >= vh * 0.45) best = cur;
-                                            cur = cur.parentElement;
-                                        }
-                                        if (best) {
-                                            scanList = [best];
-                                            break;
-                                        }
-                                    }
-                                } else if (scanList.length === 0 && scanWholeDoc) {
-                                    scanList = [document];
-                                }
-
-                                for (const root of scanList) {
-                                    const els = root.querySelectorAll ? root.querySelectorAll('iframe, embed, object, a[href]') : [];
-                                    for (const el of els) {
-                                        if (el.src) urls.push(el.src);
-                                        if (el.data) urls.push(el.data);
-                                        if (el.href) urls.push(el.href);
-                                    }
-                                }
-                                return urls;
-                            }, perfMark, allowFullDoc).catch(() => []);
-
-                            for (const u of frameUrls) {
-                                if (isLikelyResumeUrl(u) && !usedResumeUrls.has(u)) {
-                                    extractedCdnUrls.add(u);
-                                }
-                            }
-                        } catch (e) {}
+                    const retrySig = await getListSignature(page);
+                    if (retrySig && retrySig !== sigBefore) {
+                        pageChanged = true;
                     }
                 }
 
-                let savedSuccess = false;
-                let duplicateBlocked = false;
-
-                const trySaveBuffer = (buf, srcUrl, label) => {
-                    if (!buf) return false;
-                    const ext = detectResumeExt(buf);
-                    if (!ext) return false;
-
-                    const hash = getBufferHash(buf);
-                    const shortUrl = srcUrl ? ` [${srcUrl.split('?')[0].slice(0, 80)}]` : '';
-                    if (savedFileHashes.has(hash)) {
-                        duplicateBlocked = true;
-                        console.log(`-> DUPLICATE SKIPPED (${label}): Matches ${savedFileHashes.get(hash)}${shortUrl}`);
-                        return false;
-                    }
-
-                    savedFileHashes.set(hash, sanitizedName);
-                    if (srcUrl && srcUrl.length > 10) usedResumeUrls.add(srcUrl);
-
-                    const outPath = path.join(downloadPath, `${sanitizedName}${ext}`);
-                    fs.writeFileSync(outPath, buf);
-                    totalSaved++;
-                    console.log(`-> SUCCESS! Saved ${sanitizedName}${ext} (${Math.round(buf.length / 1024)} KB) via ${label}${shortUrl}`);
-                    return true;
-                };
-
-                // Layer 1: Network response buffer captured during this candidate window
-                if (validResumeBuf && trySaveBuffer(validResumeBuf, validResumeUrl, 'network')) {
-                    savedSuccess = true;
+                if (!pageChanged) {
+                    console.log('-> Next page did not load new candidates. Stopping.');
+                    console.log('\n======================================================');
+                    console.log(`DONE! Processed: ${totalProcessed} | Saved: ${totalSaved} | Already existed: ${totalSkipped} | Duplicates blocked: ${totalDuplicates} | Failed/No resume: ${totalFailed}`);
+                    console.log('======================================================');
+                    break;
                 }
 
-                // Layer 2: Fetch each fresh URL (browser context first, Node https fallback)
-                if (!savedSuccess && extractedCdnUrls.size > 0) {
-                    const cookies = await activeTargetPage.cookies().catch(() => []);
-                    const cookieHeader = cookies.map(c => `${c.name}=${c.value}`).join('; ');
-                    const ua = await activeTargetPage.evaluate(() => navigator.userAgent).catch(() => 'Mozilla/5.0');
+                lastHiringUrl = page.url();
+                await new Promise(r => setTimeout(r, 1200));
+                await scrollOuterPage(page, 'top');
+                await scrollInnerListStep(page, 'top');
+                await new Promise(r => setTimeout(r, 600));
 
-                    const urlList = Array.from(extractedCdnUrls).filter(u => !usedResumeUrls.has(u));
-                    for (const u of urlList) {
-                        let buf = null;
-                        if (u.startsWith('blob:')) {
-                            for (const frame of activeTargetPage.frames()) {
-                                buf = await fetchBufferInContext(frame, u);
-                                if (buf) break;
-                            }
-                            if (!buf && activeTargetPage !== page) {
-                                for (const frame of page.frames()) {
-                                    buf = await fetchBufferInContext(frame, u);
-                                    if (buf) break;
-                                }
-                            }
-                        } else {
-                            buf = await fetchBufferInContext(activeTargetPage, u);
-                            if (!buf) buf = await downloadBuffer(u, cookieHeader, ua);
-                        }
-
-                        if (buf && trySaveBuffer(buf, u, u.startsWith('blob:') ? 'blob-fetch' : 'url-fetch')) {
-                            savedSuccess = true;
-                            break;
-                        }
-                    }
+                const openedNext = await clickFirstCandidateRow(page);
+                if (!openedNext) {
+                    console.log('-> Could not open first candidate on the new page. Stopping.');
+                    console.log('\n======================================================');
+                    console.log(`DONE! Processed: ${totalProcessed} | Saved: ${totalSaved} | Already existed: ${totalSkipped} | Duplicates blocked: ${totalDuplicates} | Failed/No resume: ${totalFailed}`);
+                    console.log('======================================================');
+                    break;
                 }
-
-                // Layer 3: Click Download button inside modal + watch native Downloads folder
-                if (!savedSuccess) {
-                    const modalDl = await clickModalDownloadButton(page);
-                    if (modalDl.clicked && modalDl.href && isLikelyResumeUrl(modalDl.href) && !usedResumeUrls.has(modalDl.href)) {
-                        const buf = await fetchBufferInContext(page, modalDl.href);
-                        if (buf && trySaveBuffer(buf, modalDl.href, 'modal-link')) {
-                            savedSuccess = true;
-                        }
-                    }
-
-                    if (!savedSuccess) {
-                        for (let waitStep = 0; waitStep < 26; waitStep++) {
-                            await new Promise(r => setTimeout(r, 500));
-                            try {
-                                const currentFiles = fs.readdirSync(downloadPath);
-                                const isDownloading = currentFiles.some(f => /\.(crdownload|tmp|opdownload)$/i.test(f));
-
-                                const completed = currentFiles
-                                    .filter(f => !filesBefore.has(f) && !/\.(crdownload|tmp|opdownload)$/i.test(f) && !f.startsWith('.'))
-                                    .map(f => {
-                                        const full = path.join(downloadPath, f);
-                                        const stat = fs.statSync(full);
-                                        return { name: f, full, time: stat.mtime.getTime(), size: stat.size };
-                                    })
-                                    .filter(f => f.size >= 1024 && f.time >= downloadStartTime - 3000)
-                                    .sort((a, b) => b.time - a.time);
-
-                                if (completed.length > 0) {
-                                    const newest = completed[0];
-                                    const nativeBuf = fs.readFileSync(newest.full);
-                                    const detectedExt = detectResumeExt(nativeBuf);
-                                    const fileExt = path.extname(newest.name).toLowerCase();
-                                    const finalExt = detectedExt || (['.pdf', '.docx', '.doc'].includes(fileExt) ? fileExt : null);
-
-                                    if (!finalExt) {
-                                        fs.unlinkSync(newest.full);
-                                        continue;
-                                    }
-
-                                    const hash = getBufferHash(nativeBuf);
-                                    if (savedFileHashes.has(hash)) {
-                                        fs.unlinkSync(newest.full);
-                                        duplicateBlocked = true;
-                                        console.log(`-> DUPLICATE SKIPPED (native download): Matches ${savedFileHashes.get(hash)}`);
-                                        break;
-                                    }
-
-                                    savedFileHashes.set(hash, sanitizedName);
-                                    const outPath = path.join(downloadPath, `${sanitizedName}${finalExt}`);
-                                    if (newest.full !== outPath) {
-                                        if (fs.existsSync(outPath)) fs.unlinkSync(outPath);
-                                        fs.renameSync(newest.full, outPath);
-                                    }
-                                    totalSaved++;
-                                    console.log(`-> SUCCESS! Saved ${sanitizedName}${finalExt} (${Math.round(newest.size / 1024)} KB) via native-download`);
-                                    savedSuccess = true;
-                                    break;
-                                }
-
-                                if (!isDownloading && waitStep >= (modalDl.clicked ? 12 : 4)) break;
-                            } catch (e) {}
-                        }
-                    }
-                }
-
-                captureActive = false;
-
-                // Clean up any leftover stray temp/numeric files created during this attempt
-                try {
-                    const filesAfter = fs.readdirSync(downloadPath);
-                    for (const f of filesAfter) {
-                        if (!filesBefore.has(f) && !f.startsWith(`${sanitizedName}.`) && /^\d{10,16}\.(pdf|docx?)$/i.test(f)) {
-                            try { fs.unlinkSync(path.join(downloadPath, f)); } catch (e) {}
-                        }
-                    }
-                } catch (e) {}
-
-                if (!savedSuccess) {
-                    if (duplicateBlocked) totalDuplicates++;
-                    else totalFailed++;
-                    console.log(`-> Failed for ${candidateName} (modal=${act.modalOpen}, tab=${act.newTab}, urls=${extractedCdnUrls.size}, dup=${duplicateBlocked})`);
-                }
-
-                // Clean up extra tabs and modal before moving to the next candidate
-                const afterPages = await browser.pages();
-                for (const p of afterPages) {
-                    if (p !== page) await p.close().catch(() => {});
-                }
-                await closeOpenModals(page);
 
             } catch (candidateErr) {
                 captureActive = false;
